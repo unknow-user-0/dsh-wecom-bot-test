@@ -228,7 +228,18 @@ export function createConsolidator({ dsh, getConfig, log }) {
     }
   }
 
-  return { run, tick, status, ready, noteActivity }
+  /**
+   * 换机器人时清掉提炼水位。
+   * 水位记的是「哪天的流水已经变成记忆了」。换机器人后流水和记忆都清空了，
+   * 水位留着的话新机器人第一天的流水会被误判成「已经整理过」而跳过。
+   */
+  function clearState() {
+    saveState({ processed: {}, runs: {}, last: null })
+    lastActivityAt = 0
+    lastFlexTriggeredAt = 0
+  }
+
+  return { run, tick, status, ready, noteActivity, clearState }
 }
 
 function describe(s) {

@@ -247,5 +247,15 @@ export function createBackfill({ log, mcpFor, appendOnly, getConfig }) {
     }
   }
 
-  return { touch, fill, fillAll, watermarkOf, hasSeen, flush, file: WATER_FILE }
+  /**
+   * 换机器人时清空水位。
+   * 水位里的 chatId 属于上一台机器人，留着的话新机器人这边
+   * 会被判成「这些会话已经补拉过」，该补的补不回来。
+   */
+  function reset() {
+    state.chats = {}
+    dirty = true
+  }
+
+  return { touch, fill, fillAll, watermarkOf, hasSeen, flush, reset, file: WATER_FILE }
 }

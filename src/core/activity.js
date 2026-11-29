@@ -4,7 +4,7 @@
 // 用于①面板展示 ②切白名单时看到谁是陌生的 ③排障
 
 import { join } from 'node:path'
-import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, unlinkSync } from 'node:fs'
 import { DATA_DIR } from '../core/config.js'
 
 const FILE = join(DATA_DIR, 'log.jsonl')
@@ -32,6 +32,17 @@ function persist() {
 }
 
 export function flushLog() { persist() }
+
+/**
+ * 换机器人时清空流水。
+ * 落盘前先 persist —— 内存里攒的那批属于上一台机器人，
+ * 不清掉的话下次 persist 会把它们写进新机器人的文件里。
+ */
+export function clearActivity() {
+  persist()
+  try { if (existsSync(FILE)) unlinkSync(FILE) } catch {}
+  buf = []
+}
 
 /** 面板：最近的流水 */
 export function recentEntries(limit = 100, filter = {}) {

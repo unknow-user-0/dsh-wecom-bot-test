@@ -6,6 +6,14 @@
 // 主要在钉住各种情况分别给出什么结论，而不是跑通就算。
 
 import { diagnoseChatId, isEncryptedId, maskId } from '../src/wecom/diagnose.js'
+import { resetChatIdCache, noteInbound } from '../src/wecom/chatid.js'
+
+/** 把毫秒转成企微那种「YYYY-MM-DD HH:mm:ss」本地时间 */
+function stamp(ms) {
+  const d = new Date(ms)
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+}
 
 let pass = 0
 let fail = 0
@@ -14,8 +22,8 @@ function ok(cond, name, extra = '') {
   else { fail++; console.log(`❌ ${name}${extra ? ' → ' + extra : ''}`) }
 }
 
-const ENC = 'wofL_hCgAAJ5l8Bm66pquN28rQ76vQWg'   // 本机那种加密串
-const ENC2 = 'wofL_hCgAAqoPHd4P22U0inqcZmO4blw'
+const ENC = 'woFAKEAAAA1111BBBB2222CCCC3333'   // 本机那种加密串
+const ENC2 = 'woFAKEBBBB1111CCCC2222DDDD3333'
 const PLAIN = 'JiYou'                              // 珊瑚那台的明文
 
 /** 假 mcpFor：按 service 给客户端，记录调用过哪些服务 */
@@ -74,7 +82,7 @@ ok(maskId('').includes('空'), '空值有明确文案')
 console.log('\n— ② 正常企业（chat_id == userid）—')
 {
   const { mcpFor, calls } = makeMcp({
-    msg: msgSvc([session(ENC, ' 季游'), session(ENC2, '流明'), session('wrfL_hCgAAH', '太子', 'group')]),
+    msg: msgSvc([session(ENC, ' 季游'), session(ENC2, '流明'), session('wrFAKEGROUP', '太子', 'group')]),
   })
   const r = await diagnoseChatId({ cfg: baseCfg(), mcpFor })
   ok(r.level === 'ok', '结论是 ok', r.level)
@@ -83,60 +91,65 @@ console.log('\n— ② 正常企业（chat_id == userid）—')
   ok(r.data.conversion === null, '没做换算')
 }
 
-// ---------------- ③明文 userid，能换算 ----------------
-console.log('\n— ③ 明文 userid，通讯录能换算 —')
-{
-  const cfg = baseCfg({
-    admins: [{
-      userid: PLAIN, name: '老铁', role: 'owner',
-      mcp: { msg: 'https://x/msg', contact: 'https://x/contact' },
-    }],
-  })
-  const { mcpFor, calls } = makeMcp({
-    msg: msgSvc([session(ENC, '季游'), session('wrfL_hCgAAH', '太子', 'group')]),
-    contact: contactSvc([{ userid: ENC, name: '季游', matched_keywords: [PLAIN] }]),
-  })
-  const r = await diagnoseChatId({ cfg, mcpFor })
-  const text = r.lines.join('\n')
-  ok(calls.includes('contact'), '真的去查了通讯录（不是只说「可能需要」）')
-  ok(r.data.conversion?.ok === true, '换算成功')
-  ok(text.includes('能自动换算过去'), '文案说明能自动换算')
-  ok(text.includes('对得上'), '换出来的 ID 在会话列表里能找到')
-  ok(r.level === 'ok', '这种情况算 ok（能发出去）', r.level)
-}
-
-// ---------------- ④明文 userid，换算不出来但有 contact ----------------
-console.log('\n— ④ 明文 userid，通讯录没唯一命中 —')
-{
-  const cfg = baseCfg({
-    admins: [{ userid: PLAIN, name: '老铁', role: 'owner', mcp: { msg: 'https://x/msg', contact: 'https://x/contact' } }],
-  })
-  const { mcpFor } = makeMcp({
-    msg: msgSvc([session(ENC, '季游')]),
-    contact: contactSvc([{ userid: ENC, name: '季游' }, { userid: ENC2, name: '季游2' }]),
-  })
-  const r = await diagnoseChatId({ cfg, mcpFor })
-  ok(r.level === 'err', '命中两条 → 结论是 err（发不出去）', r.level)
-  ok(r.lines.join('\n').includes('换算不出来'), '文案说换算不出来')
-  ok(r.data.conversion?.ok === false, 'data 里如实标记失败')
-}
-
-// ---------------- ⑤没配 contact ----------------
-console.log('\n— ⑤ 明文 userid 但没配 contact —')
+// ---------------- ③明文 userid，刚发过消息 → 能按时间锚定算出来 ----------------
+console.log('\n— ③ 明文 userid，刚发过消息能算出会话 ID —')
 {
   const cfg = baseCfg({
     admins: [{ userid: PLAIN, name: '老铁', role: 'owner', mcp: { msg: 'https://x/msg' } }],
   })
-  const { mcpFor, calls } = makeMcp({ msg: msgSvc([session(ENC, '季游')]) })
+  const now = Date.now()
+  // 会话列表里最新那条就是「他刚才发消息」的那个会话，时间贴着现在
+  const { mcpFor, calls } = makeMcp({
+    msg: msgSvc([session(ENC, '阿巴阿巴'), session('wrFAKEGROUP', '太子', 'group')]),
+  })
+  resetChatIdCache()
+  noteInbound(PLAIN, now, true)
+  // 让会话列表的时间与 noteInbound 对齐
+  const { mcpFor: mcpFor2 } = makeMcp({
+    msg: { call: async () => ({ sessions: [{ chat_id: ENC, chat_name: '阿巴阿巴', chat_type: 'single', last_msg_time: stamp(now - 2000) }], sessions_count: 1, errcode: 0 }) },
+  })
+  const r = await diagnoseChatId({ cfg, mcpFor: mcpFor2 })
+  const text = r.lines.join('\n')
+  ok(r.data.conversion?.ok === true, '按时间锚定算出来了', JSON.stringify(r.data.conversion))
+  ok(text.includes('时间锚定'), '文案说明是按时间算出来的（不是查通讯录）')
+  ok(text.includes('对得上'), '换出来的 ID 在会话列表里能找到')
+  ok(r.level === 'ok', '这种情况算 ok（能发出去）', r.level)
+  ok(!calls.includes('contact'), '不再去碰通讯录')
+}
+
+// ---------------- ④明文 userid，但没记录他刚说过话 ----------------
+console.log('\n— ④ 明文 userid，不知道他什么时候说过话 —')
+{
+  const cfg = baseCfg({
+    admins: [{ userid: PLAIN, name: '老铁', role: 'owner', mcp: { msg: 'https://x/msg' } }],
+  })
+  resetChatIdCache()
+  const { mcpFor } = makeMcp({ msg: msgSvc([session(ENC, '阿巴阿巴')]) })
+  const r = await diagnoseChatId({ cfg, mcpFor })
+  ok(r.level === 'err', '算不出来 → 结论是 err（发不出去）', r.level)
+  ok(r.lines.join('\n').includes('算不出来'), '文案说算不出来')
+  ok(r.data.conversion?.ok === false, 'data 里如实标记失败')
+  ok(r.lines.join('\n').includes('发一条私信'), '告诉他下一步：让那个人先发一条消息')
+}
+
+// ---------------- ⑤记得他刚说过话，但会话列表时间对不上 ----------------
+console.log('\n— ⑤ 记得他刚说过话，但会话列表时间对不上 —')
+{
+  const cfg = baseCfg({
+    admins: [{ userid: PLAIN, name: '老铁', role: 'owner', mcp: { msg: 'https://x/msg' } }],
+  })
+  resetChatIdCache()
+  const now = Date.now()
+  noteInbound(PLAIN, now, false)   // 本地钟
+  // 会话列表里最新一条是 5 分钟前 —— 超出 60 秒窗口
+  const { mcpFor } = makeMcp({
+    msg: { call: async () => ({ sessions: [{ chat_id: ENC, chat_name: '阿巴阿巴', chat_type: 'single', last_msg_time: stamp(now - 5 * 60 * 1000) }], sessions_count: 1, errcode: 0 }) },
+  })
   const r = await diagnoseChatId({ cfg, mcpFor })
   const text = r.lines.join('\n')
-  // 会问一次 mcpFor('contact')（问了才知道没配），但不该真的发出通讯录请求 ——
-  // 假客户端里没给它挂任何 call，用得着就会抛错，能跑到这里说明没调。
-  ok(calls.includes('contact'), '会问一次 contact 有没有配')
-  ok(r.data.conversion?.ok === false, '没配 contact 就换算不出来')
+  ok(r.data.conversion?.ok === false, '算不出来')
+  ok(text.includes('时钟'), '文案点出可能是时钟差', text.slice(-200))
   ok(r.level === 'err', '结论是 err', r.level)
-  ok(text.includes('没配 contact'), '文案直接点出没配 contact')
-  ok(text.includes('配置 MCP'), '告诉用户去哪儿配')
 }
 
 // ---------------- ⑥没有管理员 ----------------
@@ -175,7 +188,7 @@ console.log('\n— ⑧ msg 服务调不通 —')
 // ---------------- ⑨没有单聊会话 ----------------
 console.log('\n— ⑨ 会话列表里没有单聊 —')
 {
-  const { mcpFor } = makeMcp({ msg: msgSvc([session('wrfL_hCgAAH', '太子', 'group')]) })
+  const { mcpFor } = makeMcp({ msg: msgSvc([session('wrFAKEGROUP', '太子', 'group')]) })
   const r = await diagnoseChatId({ cfg: baseCfg(), mcpFor })
   const text = r.lines.join('\n')
   ok(r.level === 'warn' || r.level === 'err', '不是 ok（判不了）', r.level)

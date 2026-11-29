@@ -16,7 +16,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'wecom-access-'))
 
-const { checkAccess } = await import('../src/chat/access.js')
+const { checkAccess, autoRegister } = await import('../src/chat/access.js')
 const { createHub } = await import('../src/chat/hub.js')
 
 let pass = 0
@@ -26,8 +26,10 @@ const ok = (name, cond, detail) => {
   else { fail += 1; console.log('  ❌', name, detail === undefined ? '' : `→ ${detail}`) }
 }
 
-// 注意 allow.users / allow.groups 在正常化之后存的是**纯 id 字符串**
-// （config.js 的 normalize 用 asId 映射过），不是对象数组。
+// 注意 allow.users / allow.groups 在正常化之后存的是**对象数组**
+// （config.js 的 normalize 用 asUser / asGroup 映射过，见那边的注释），
+// 但 userInAllow / groupInAllow 两种写法都认 —— 老配置里可能还是裸字符串，
+// 而这里手写的 cfg 故意混着放，正是要验「兼容旧写法」这半边没被写死。
 const cfg = {
   accessMode: 'whitelist',
   admins: [
@@ -80,6 +82,41 @@ console.log('\n⑤ 没有管理员时不会崩')
 const empty = { accessMode: 'whitelist', admins: [], allow: { users: [], groups: [] } }
 ok('admins 为空不抛错', (() => { try { checkAccess(empty, dm('u_x')); return true } catch { return false } })())
 ok('没人被误判成 owner', !checkAccess(empty, dm('u_x')).allowed)
+
+console.log('\n⑥ 白名单条目是对象也要认（B 方案：userId 匹配 + name 显示）')
+const objCfg = {
+  accessMode: 'whitelist',
+  admins: [],
+  allow: {
+    users: [{ userId: 'u_obj', chatId: 'woENC', name: '阿巴阿巴' }, { userId: 'u_noname', name: '' }],
+    groups: [{ chatId: 'grp_obj', name: '太子群' }],
+  },
+}
+ok('对象条目按 userId 匹配', checkAccess(objCfg, dm('u_obj')).allowed)
+ok('对象条目的 name 不影响匹配', checkAccess(objCfg, dm('阿巴阿巴')).allowed === false)
+ok('没名字的条目也能匹配', checkAccess(objCfg, dm('u_noname')).allowed)
+ok('对象条目的群按 chatId 匹配', checkAccess(objCfg, grp('grp_obj')).allowed)
+ok('群名不参与匹配', checkAccess(objCfg, grp('太子群')).allowed === false)
+// 混着放：老配置是字符串、新配置是对象，一起用不能瘸一半
+const mixed = {
+  accessMode: 'whitelist',
+  admins: [],
+  allow: { users: ['u_str', { userId: 'u_obj' }], groups: ['grp_str', { chatId: 'grp_obj' }] },
+}
+ok('字符串与对象混放：字符串条目照样放行', checkAccess(mixed, dm('u_str')).allowed)
+ok('字符串与对象混放：对象条目照样放行', checkAccess(mixed, dm('u_obj')).allowed)
+
+console.log('\n⑦ 开放模式自动登记写的是对象')
+const autoCfg = { accessMode: 'open', autoRegister: true, admins: [], allow: { users: [], groups: [] } }
+const addedUser = autoRegister(autoCfg, { kind: 'dm', chatId: 'woPLAIN', userId: 'u_new', displayName: '新人' })
+ok('登记了', addedUser?.kind === 'user' && addedUser?.id === 'u_new')
+ok('存成对象不是字符串', typeof autoCfg.allow.users[0] === 'object' && autoCfg.allow.users[0].userId === 'u_new', JSON.stringify(autoCfg.allow.users))
+ok('顺手记了昵称', autoCfg.allow.users[0].name === '新人')
+autoRegister(autoCfg, { kind: 'group', chatId: 'grp_new', userId: 'u_new', groupName: '新群' })
+ok('群也存成对象', autoCfg.allow.groups[0]?.chatId === 'grp_new' && autoCfg.allow.groups[0]?.name === '新群', JSON.stringify(autoCfg.allow.groups))
+// 登记的对象必须能被自己认回来（写和读用同一套形状，否则登记完还是进不来）
+ok('登记完立刻就能聊', checkAccess(autoCfg, dm('u_new')).allowed)
+ok('登记完的群立刻能聊', checkAccess(autoCfg, grp('grp_new')).allowed)
 
 console.log(`\n${fail ? '❌' : '✅'} ${pass} 项通过${fail ? `，${fail} 项失败` : ''}\n`)
 process.exit(fail ? 1 : 0)

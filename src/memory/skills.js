@@ -191,3 +191,12 @@ export function stats() {
   const db = load()
   return { count: db.items.length, merged: db.items.filter((s) => (s.times || 1) > 1).length }
 }
+
+/**
+ * 换机器人时清空全部技能。
+ * 技能是从「谁怎么说话」里提炼出来的，换一台机器人就等于换一群人，
+ * 留着这些会让模型拿前一个人的习惯应付新的人。
+ */
+export function clearAll() {
+  save({ items: [], rev: 0 })
+}

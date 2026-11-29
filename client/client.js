@@ -490,6 +490,12 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
     // ---------------- 概览 ----------------
     function Overview({ st, cfg, setWizard }) {
       return h('div', { className: 'wb-sect' },
+        // 换过机器人：必须显眼地说一次。不然用户看到管理员和白名单全空，
+        // 只会以为「配置丢了」，然后在旧配置上瞎找。
+        st.identitySwitch ? h(Card, { title: '换过机器人' },
+          h('p', { className: 'wb-hint', style: { margin: 0 } }, st.identitySwitch.text),
+          h('div', { className: 'wb-row', style: { marginTop: 12 } },
+            h(Btn, { kind: 'primary', onClick: () => setWizard(true) }, '重新加自己'))) : null,
         !st.setupDone ? h(Card, { title: '还没配置完', hint: '三步就能聊起来：填 bot_id+secret → 用手机给机器人发条私信拿自己的 userid → 把 userid 填成管理员。' },
           h(Btn, { kind: 'primary', onClick: () => setWizard(true) }, '打开引导向导'))
           : h(Card, { title: '引导向导', hint: '配好了也能再来一遍；只改你填的东西，不会重置已有设置。' },
@@ -576,6 +582,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
       const [mcpTab, setMcpTab] = useState('msg')
       const [mcpUrl, setMcpUrl] = useState('')
       const [testing, setTesting] = useState(false)
+      const [edit, setEdit] = useState({ userid: '', name: '' })
 
       const add = async () => {
         if (!userid.trim()) return toast('先填 userid', 'err')
@@ -585,8 +592,27 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
       }
       const remove = async (id) => {
         const r = await post('/admin/remove', { userid: id })
-        if (r?.ok) { toast('已移除', 'ok'); void reload() }
-        else toast(r?.message || '移除失败', 'err')
+        if (r?.ok) {
+          // 删掉主人时后端会带一句说明（「现在没有主人了」），别丢掉
+          toast(r.message || '已移除', r.message ? 'warn' : 'ok')
+          if (open === id) setOpen('')
+          void reload()
+        } else toast(r?.message || '移除失败', 'err')
+      }
+      const saveEdit = async (id, role) => {
+        const body = { userid: id }
+        const nextId = String(edit.userid || '').trim()
+        if (nextId && nextId !== id) body.nextUserid = nextId
+        if (edit.name !== '') body.name = edit.name
+        if (role) body.role = role
+        const r = await post('/admin/update', body)
+        if (!r?.ok) { toast(r?.message || '没改成', 'err'); return }
+        // 凭据没搬过去这类情况必须说出来，否则用户以为改好了
+        if (r.warning) toast(r.warning, 'warn')
+        else toast(role === 'owner' ? '已设为主人' : role === 'admin' ? '已降为管理员' : '改好了', 'ok')
+        setEdit({ userid: '', name: '' })
+        if (body.nextUserid && open === id) setOpen(body.nextUserid)
+        void reload()
       }
       const setOne = async (id, service, url) => {
         const r = await post('/admin/mcp', { userid: id, service, url })
@@ -616,7 +642,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
       return h('div', { className: 'wb-sect' },
         h(Card, { title: '加管理员', hint: 'userid 让本人给机器人发一条私信就能看到（机器人会回他的 ID）。第一个是主人档，会有电脑权限。' },
           h('div', { className: 'wb-grid' },
-            h(Field, { label: 'userid', tip: '企业内唯一，形如 wofL_hCgAAJ5…' },
+            h(Field, { label: 'userid', tip: '企业内唯一，形如 woFAKEAAAA11…' },
               h('input', { className: 'wb-input wb-mono', value: userid, onChange: (e) => setUserid(e.target.value) })),
             h(Field, { label: '称呼（可选）' },
               h('input', { className: 'wb-input', value: name, onChange: (e) => setName(e.target.value) }))),
@@ -628,9 +654,47 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
               h('div', { className: 'main' },
                 h('div', { className: 't' }, a.name || a.userid),
                 h('div', { className: 'd wb-mono' }, a.userid)),
-              h(Btn, { sm: true, kind: 'primary', onClick: () => setOpen(open === a.userid ? '' : a.userid) }, open === a.userid ? '收起 MCP' : '配 MCP'),
-              a.role !== 'owner' ? h(Btn, { sm: true, kind: 'danger', onClick: () => void remove(a.userid) }, '移除') : null),
+              h(Btn, {
+                sm: true, kind: 'primary',
+                // 展开时把当前值灌进编辑框，否则用户得自己再抄一遍 userid
+                onClick: () => {
+                  const opening = open !== a.userid
+                  setOpen(opening ? a.userid : '')
+                  setEdit(opening ? { userid: a.userid, name: a.name || '' } : { userid: '', name: '' })
+                },
+              }, open === a.userid ? '收起' : '配置 MCP'),
+              // 主人那行原来连「移除」都没有，等于「主人删不掉」。
+              // 现在两个都能删 —— 删完没有主人是允许的（主人档位的工具暂时没人能用），
+              // 比「自动把下一个人提成主人」安全。
+              h(Btn, { sm: true, kind: 'danger', onClick: () => void remove(a.userid) }, '移除')),
             open === a.userid ? h('div', { style: { width: '100%', marginTop: 10, paddingTop: 10, borderTop: '1px dashed var(--wb-line)' } },
+              // ---- 改身份 ----
+              // userid 填错了（比如把后台明文 ID 当成加密 userid）原来只能删了重加，
+              // 而主人那行删不掉、删了又会被自动提回来 —— 于是彻底改不了。
+              h('div', { className: 'wb-row', style: { marginBottom: 8, gap: 8 } },
+                h('input', {
+                  className: 'wb-input wb-mono', style: { flex: '1 1 260px' }, value: edit.userid,
+                  placeholder: 'userid（让本人给机器人发条私信就能看到）',
+                  onChange: (e) => setEdit({ ...edit, userid: e.target.value }),
+                }),
+                h('input', {
+                  className: 'wb-input', style: { flex: '0 1 140px' }, value: edit.name,
+                  placeholder: '称呼（可选）',
+                  onChange: (e) => setEdit({ ...edit, name: e.target.value }),
+                }),
+                h(Btn, {
+                  sm: true, kind: 'primary',
+                  disabled: !String(edit.userid || '').trim(),
+                  onClick: () => void saveEdit(a.userid),
+                }, '保存'),
+                a.role === 'owner'
+                  ? h(Btn, { sm: true, kind: 'ghost', onClick: () => void saveEdit(a.userid, 'admin') }, '降为管理员')
+                  : h(Btn, { sm: true, kind: 'ghost', onClick: () => void saveEdit(a.userid, 'owner') }, '设为主人')),
+              h('div', { className: 'wb-hint', style: { marginBottom: 10 } },
+                a.role === 'owner'
+                  ? '这是主人档，能碰本机文件、开浏览器。改 userid 时已配的 MCP 地址会一起搬过去。'
+                  : '普通管理员只能聊，碰不了本机文件。设成主人会把原来的主人降级（主人只有一个）。'),
+              // ---- 配 MCP ----
               h('div', { className: 'wb-row', style: { marginBottom: 8 } },
                 h('div', { className: 'wb-seg' }, (services || []).map((s) => h('button', {
                   key: s.id, type: 'button', className: cx(mcpTab === s.id && 'on'),
@@ -667,9 +731,70 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
     }
 
     // ---------------- 准入 ----------------
+    // 三张卡：谁能来（白名单）、谁想进来（待加名单）、连发合并。
+    //
+    // 白名单条目在面板里长这样：{ userId, name }。userId 是匹配键，不可空；
+    // name 只是给人看的备注（陌生人自己发消息时企微会带昵称），删改都不影响准入。
+    // 所以下面所有操作都按 userId / chatId 定位，绝不按 name。
     function Access({ cfg, draft, setD, toast, reload }) {
       const [uid, setUid] = useState('')
       const [gid, setGid] = useState('')
+      const [pend, setPend] = useState(null)
+      // 待加名单是服务端热数据（陌生人一来就变），不进 cfg、不进 draft，
+      // 也不该被「保存」按钮管 —— 单独拉、单独放行。
+      const loadPend = useCallback(() => {
+        void get('/pending').then((r) => { if (r?.ok) setPend(r.items || []) })
+      }, [])
+      useEffect(() => { loadPend() }, [loadPend])
+
+      const users = draft.allow?.users || []
+      const groups = draft.allow?.groups || []
+      const addUser = (userId, name) => {
+        const v = String(userId || '').trim()
+        if (!v) return
+        if (users.some((u) => u.userId === v)) return
+        setD('allow.users', [...users, { userId: v, name: String(name || '').trim() }])
+      }
+      const addGroup = (chatId, name) => {
+        const v = String(chatId || '').trim()
+        if (!v) return
+        if (groups.some((g) => g.chatId === v)) return
+        setD('allow.groups', [...groups, { chatId: v, name: String(name || '').trim() }])
+      }
+      // 待加名单放行：直接落库不走 draft。理由是这里本来就绕开了「保存」流程
+      // （陌生人随时在来，等用户点保存才生效太别扭），而且动作幂等、可撤销
+      // （放行之后名单上就有「删」按钮）。
+      const approve = async (item) => {
+        const r = await post('/pending/add', { kind: item.kind, id: item.id, name: item.name })
+        if (r?.ok) { toast(item.kind === 'group' ? '群已放行' : `${item.name || item.id} 已放行`, 'ok'); void reload(); loadPend() }
+        else toast(r?.message || '放行失败', 'err')
+      }
+      const dismiss = async (item) => {
+        const r = await post('/pending/drop', { kind: item.kind, id: item.id })
+        if (r?.ok) { setPend(r.items || []); toast('已忽略', 'ok') } else toast(r?.message || '删除失败', 'err')
+      }
+
+      const pendingCard = h(Card, {
+        title: '等着进来的（' + (pend === null ? '…' : pend.length) + '）',
+        hint: '谁给机器人发过消息但被挡下了，就会出现在这。点「放行」直接进白名单，不用让对方抄 ID 给你。',
+      },
+        pend === null
+          ? h('div', { className: 'wb-dim wb-small' }, '读取中…')
+          : (pend.length
+            ? h('div', { className: 'wb-list' }, pend.map((it) => h('div', { key: it.kind + ':' + it.id, className: 'wb-item' },
+              h('div', { className: 'main' },
+                h('div', { className: 't' },
+                  it.name || (it.kind === 'group' ? '（没取到群名）' : '（没取到昵称）'),
+                  it.kind === 'group' ? h('span', { className: 'wb-tag', style: { marginLeft: 6 } }, '群') : null,
+                  it.count > 1 ? h('span', { className: 'wb-tag', style: { marginLeft: 6 } }, '说过 ' + it.count + ' 次') : null),
+                h('div', { className: 'wb-dim wb-small wb-mono' }, it.id)),
+              h('div', { className: 'wb-row' },
+                h(Btn, { sm: true, kind: 'primary', onClick: () => void approve(it) }, '放行'),
+                h(Btn, { sm: true, kind: 'ghost', onClick: () => void dismiss(it) }, '忽略')))))
+            : h(Empty, null, '还没有人等着 —— 陌生人给机器人发消息后会自动出现在这里。')),
+        h('div', { className: 'wb-row', style: { marginTop: 10 } },
+          h(Btn, { sm: true, kind: 'ghost', onClick: loadPend }, '刷新')))
+
       return h('div', { className: 'wb-sect' },
         h(Card, { title: '准入模式', hint: '白名单（开源默认）：只有名单里的人/群能聊。开放：谁给机器人发消息都能聊，还能自动登记名单，方便以后切回白名单。' },
           h('div', { className: 'wb-seg' },
@@ -680,37 +805,43 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
               h('div', null, '自动登记来过的人 / 群'),
               h('div', { className: 'wb-dim wb-small' }, '开放模式下把每个来过的都记进名单，将来切白名单时名单现成')) ,
             h(Switch, { on: !!draft.autoRegister, onChange: (v) => setD('autoRegister', v) })) : null),
-        h(Card, { title: '可聊天的人（' + (draft.allow?.users || []).length + '）', hint: '只认 userid。让对方给机器人发私信，机器人会把他的 ID 告诉他。' },
+        pendingCard,
+        h(Card, { title: '可聊天的人（' + users.length + '）', hint: '按 userid 认人。让对方给机器人发私信，机器人会把他的 ID 告诉他；更省事的办法是看上面那张「等着进来的」。' },
           h('div', { className: 'wb-row', style: { marginBottom: 10 } },
             h('input', { className: 'wb-input wb-mono', style: { flex: 1, minWidth: 200 }, value: uid, placeholder: 'userid', onChange: (e) => setUid(e.target.value) }),
             h(Btn, {
               kind: 'primary', onClick: () => {
-                const v = uid.trim()
-                if (!v) return
-                if (!(draft.allow.users || []).includes(v)) setD('allow.users', [...(draft.allow.users || []), v])
+                addUser(uid)
                 setUid('')
               },
             }, '加')),
-          (draft.allow?.users || []).length
-            ? h('div', { className: 'wb-list' }, draft.allow.users.map((u) => h('div', { key: u, className: 'wb-item' },
-              h('div', { className: 'main' }, h('div', { className: 't wb-mono' }, u)),
-              h(Btn, { sm: true, kind: 'ghost', onClick: () => setD('allow.users', draft.allow.users.filter((x) => x !== u)) }, '删'))))
+          users.length
+            ? h('div', { className: 'wb-list' }, users.map((u) => h('div', { key: u.userId, className: 'wb-item' },
+              h('div', { className: 'main' },
+                h('div', { className: 't wb-mono' }, u.userId),
+                u.name ? h('div', { className: 'wb-dim wb-small' }, u.name) : null),
+              h(Btn, {
+                sm: true, kind: 'ghost',
+                // 按 userId 过滤，别按对象引用 —— 数组是每次渲染重建的，
+                // 按引用比对从来没命中过，点了没反应。
+                onClick: () => setD('allow.users', users.filter((x) => x.userId !== u.userId)),
+              }, '删'))))
             : h(Empty, null, '名单是空的 —— 白名单模式下谁也聊不了。')),
-        h(Card, { title: '可聊天的群（' + (draft.allow?.groups || []).length + '）', hint: '群 chatid。没 @ 机器人也进不来消息（企微协议如此），但名单里没有的群，@ 了也不理。' },
+        h(Card, { title: '可聊天的群（' + groups.length + '）', hint: '群 chatid。没 @ 机器人也进不来消息（企微协议如此），但名单里没有的群，@ 了也不理。' },
           h('div', { className: 'wb-row', style: { marginBottom: 10 } },
             h('input', { className: 'wb-input wb-mono', style: { flex: 1, minWidth: 200 }, value: gid, placeholder: '群 chatid', onChange: (e) => setGid(e.target.value) }),
             h(Btn, {
               kind: 'primary', onClick: () => {
-                const v = gid.trim()
-                if (!v) return
-                if (!(draft.allow.groups || []).includes(v)) setD('allow.groups', [...(draft.allow.groups || []), v])
+                addGroup(gid)
                 setGid('')
               },
             }, '加')),
-          (draft.allow?.groups || []).length
-            ? h('div', { className: 'wb-list' }, draft.allow.groups.map((g) => h('div', { key: g, className: 'wb-item' },
-              h('div', { className: 'main' }, h('div', { className: 't wb-mono' }, g)),
-              h(Btn, { sm: true, kind: 'ghost', onClick: () => setD('allow.groups', draft.allow.groups.filter((x) => x !== g)) }, '删'))))
+          groups.length
+            ? h('div', { className: 'wb-list' }, groups.map((g) => h('div', { key: g.chatId, className: 'wb-item' },
+              h('div', { className: 'main' },
+                h('div', { className: 't wb-mono' }, g.chatId),
+                g.name ? h('div', { className: 'wb-dim wb-small' }, g.name) : null),
+              h(Btn, { sm: true, kind: 'ghost', onClick: () => setD('allow.groups', groups.filter((x) => x.chatId !== g.chatId)) }, '删'))))
             : h(Empty, null, '还没有群。')),
         h(Card, { title: '连发合并', hint: '对方打字慢时会连发好几条。等停下来了再一起处理，只回最后一条的消息 ID（企微规定只能回刚收到的）。' },
           h('div', { className: 'wb-between' },
@@ -1717,7 +1848,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
               h(Btn, { kind: 'ghost', onClick: onClose }, '先跳过'))) : null,
           step === 1 ? h('div', null,
             h('p', { className: 'wb-hint' }, '现在用你自己的企业微信，给这个机器人发一条私信。它会回你一个 ID —— 把那串抄到下面。(不用绑定码，也不用截图)'),
-            h(Field, { label: '你的 userid', tip: '形如 wofL_hCgAAJ5l8Bm66pquN28rQ76vQWg' },
+            h(Field, { label: '你的 userid', tip: '形如 woFAKEAAAA1111BBBB2222CCCC3333' },
               h('input', { className: 'wb-input wb-mono', value: userid, onChange: (e) => setUserid(e.target.value) })),
             h('div', { style: { height: 10 } }),
             h(Field, { label: '怎么称呼你' }, h('input', { className: 'wb-input', value: name, onChange: (e) => setName(e.target.value) })),
@@ -1732,8 +1863,8 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
             h('div', { className: 'wb-row', style: { marginTop: 16 } },
               h(Btn, { kind: 'primary', onClick: () => void saveMode() }, '就这个'))) : null,
           step === 3 ? h('div', null,
-            h('p', { className: 'wb-hint' }, 'MCP 是可选增强，共 8 个服务：消息、邮件、文档、待办、日程、会议、微盘、通讯录。配了「消息」能读群历史、发文件；想让机器人「先回一张图」，需要先给主人配「文档」MCP 权限。'),
-            h('p', { className: 'wb-hint', style: { marginTop: 8 } }, '去哪配：面板「用户」页 → 管理员列表 → 找到主人 → 点「配 MCP」→ 选服务标签 → 贴对应的 https://qyapi.weixin.qq.com/mcp/v2/bot/<服务>?apikey=<KEY> → 点「存」，再点「测一下」。只有主人配的才生效。'),
+            h('p', { className: 'wb-hint' }, 'MCP 是可选增强，共 8 个服务：消息、邮件、文档、待办、日程、会议、微盘、通讯录。配了「消息」能读群历史、发文件；想让机器人「先回一张图」，需要有「邮件」「文档」「微盘」里任意一个（图片得先传上去换成 media_id）。'),
+            h('p', { className: 'wb-hint', style: { marginTop: 8 } }, '去哪配：面板「用户」页 → 管理员列表 → 找到主人 → 点「配置 MCP」→ 选服务标签 → 贴对应的 https://qyapi.weixin.qq.com/mcp/v2/bot/<服务>?apikey=<KEY> → 点「存」，再点「测一下」。只有主人配的才生效。'),
             h('div', { className: 'wb-row', style: { marginTop: 16 } },
               h(Btn, { kind: 'primary', onClick: () => void finish() }, '知道了，完成'),
               h(Btn, { kind: 'ghost', onClick: () => void finish() }, '先不配，直接完成'))) : null,

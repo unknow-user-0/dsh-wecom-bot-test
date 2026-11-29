@@ -10,6 +10,25 @@
 import { adminOf, isOwner } from '../core/config.js'
 
 /**
+ * 白名单条目的匹配键。
+ *
+ * allow.users 现在存的是 { userId, chatId, name } 对象（老配置里的裸字符串
+ * 会在 config.js 的 normalize 里补成对象），**但匹配永远只看 userId**：
+ * 回调每次给的都是明文 userid，而 chatId 是拿会话列表反推出来的，
+ * 反推方向只有「明文 → 加密」，拿不到反查路径，用它当键就等于把人锁在门外。
+ */
+export function userInAllow(cfg, userId) {
+  if (!userId) return false
+  return (cfg.allow?.users || []).some((u) => (typeof u === 'object' ? u.userId : u) === userId)
+}
+
+/** 同上，群是按群 chatid 匹配（群聊的 chatid 回调里直接给，不存在换算问题） */
+export function groupInAllow(cfg, chatId) {
+  if (!chatId) return false
+  return (cfg.allow?.groups || []).some((g) => (typeof g === 'object' ? g.chatId : g) === chatId)
+}
+
+/**
  * 判断这条消息能不能处理
  *
  * 档位（level）只有两个：
@@ -40,13 +59,13 @@ export function checkAccess(cfg, chat) {
 
   // 白名单模式
   if (chat.kind === 'dm') {
-    const hit = cfg.allow.users.includes(chat.userId)
+    const hit = userInAllow(cfg, chat.userId)
     return hit
       ? { allowed: true, reason: '私聊白名单', level: 'social', admin }
       : { allowed: false, reason: '不在私聊白名单', level: 'social', admin }
   }
   if (chat.kind === 'group') {
-    const hit = cfg.allow.groups.includes(chat.chatId)
+    const hit = groupInAllow(cfg, chat.chatId)
     return hit
       ? { allowed: true, reason: '群白名单', level: 'social', admin }
       : { allowed: false, reason: '不在群白名单', level: 'social', admin }
@@ -58,13 +77,13 @@ export function checkAccess(cfg, chat) {
 export function autoRegister(cfg, chat) {
   if (!cfg.autoRegister || cfg.accessMode !== 'open') return null
   if (chat.kind === 'dm') {
-    if (cfg.allow.users.includes(chat.userId)) return null
-    cfg.allow.users.push(chat.userId)
+    if (userInAllow(cfg, chat.userId)) return null
+    cfg.allow.users.push({ userId: chat.userId, chatId: '', name: chat.displayName || '' })
     return { kind: 'user', id: chat.userId, name: chat.displayName || '' }
   }
   if (chat.kind === 'group') {
-    if (cfg.allow.groups.includes(chat.chatId)) return null
-    cfg.allow.groups.push(chat.chatId)
+    if (groupInAllow(cfg, chat.chatId)) return null
+    cfg.allow.groups.push({ chatId: chat.chatId, name: chat.groupName || '' })
     return { kind: 'group', id: chat.chatId, name: chat.groupName || '' }
   }
   return null

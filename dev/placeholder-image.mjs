@@ -13,6 +13,7 @@ import { mkdtempSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createPlaceholder } from '../src/chat/placeholder.js'
+import { noteInbound, resetChatIdCache } from '../src/wecom/chatid.js'
 
 const problems = []
 const check = (ok, name, extra = '') => {
@@ -71,24 +72,21 @@ function fakeMcp({ ready = true, msg = false, badChatId = false } = {}) {
             state.sent.push(args)
             return { errcode: 0 }
           }
-          return { success: true }
-        },
-      }
-    }
-    if (service === 'contact') {
-      if (!badChatId) return null
-      return {
-        async call(name, args) {
-          state.calls.push({ service, name, args })
-          return {
-            errcode: 0,
-            users_count: 1,
-            users: [{
-              userid: 'real-chat',
-              name: '测试人',
-              matched_keywords: (args?.keywords || []).slice(),
-            }],
+          if (name === 'message_aibot_sessions_list') {
+            // 换算靠时间锚定：会话列表里「刚给我发消息的那个人」排在最近。
+            // 测试里由 fakeChatId() 先 noteInbound 记一笔，这里把时间对齐到那一刻。
+            return {
+              errcode: 0,
+              sessions_count: 1,
+              sessions: [{
+                chat_id: 'real-chat',
+                chat_name: '测试人',
+                chat_type: 'single',
+                last_msg_time: stamp(state.anchorAt || Date.now()),
+              }],
+            }
           }
+          return { success: true }
         },
       }
     }
@@ -101,7 +99,24 @@ function fakeMcp({ ready = true, msg = false, badChatId = false } = {}) {
       },
     }
   }
-  return { mcpFor, state }
+  return {
+    mcpFor,
+    state,
+    /** 让「这个明文 userid 刚给我发过消息」，时间与上面的会话列表对齐 */
+    anchor(plain) {
+      const at = Date.now()
+      state.anchorAt = at
+      noteInbound(plain, at, true)
+      resetChatIdCache({ keepSeen: true })
+    },
+  }
+}
+
+/** 把毫秒转成企微那种「YYYY-MM-DD HH:mm:ss」本地时间 */
+function stamp(ms) {
+  const d = new Date(ms)
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
 }
 
 const frame = (id) => ({ headers: { req_id: id } })
@@ -145,6 +160,8 @@ function build({ merge, mcp }) {
 // ---- ②d 换算过 chat_id 的企业：成功日志要说清「发给了换算后的会话」----
 {
   const mcp = fakeMcp({ msg: true, badChatId: true })
+  // 换算靠时间锚定：先让「这个人刚给我发过消息」，再触发发图
+  mcp.anchor(chat.userId)
   const { ph, logs } = build({ merge: { placeholderOn: false, placeholderImage: IMG }, mcp })
   ph.fire(frame('r2d'), chat)
   await sleep(200)

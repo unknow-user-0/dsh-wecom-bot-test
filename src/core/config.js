@@ -22,6 +22,12 @@ export const DEFAULTS = {
   observedBotName: '',     // 从群消息 @ 前缀自动学到的名字（只在 default 人格里当 {{name}} 用，不回填 botName）
   botNameAliases: [],      // 以前叫过的名字。改名时自动记下，最多 5 条，用于告诉模型「那也是在叫我」
   botId: '',               // aibotid，连上后自动回填（非敏感，可存配置）
+  // 这份配置属于哪台机器人。跟 botId 对不上就说明换过机器人，
+  // 而换机器人等于换一整套身份（见 core/identity.js 的说明）。
+  // 必须登记在这里：merge(DEFAULTS, patch) 只认 base 里有的键，
+  // 不登记的话 saveConfig 每次都会把它丢掉。
+  identityOf: '',
+  lastIdentitySwitch: null, // { at, from, to, reason } —— 给面板显示「换过机器人」用
 
   // ---- 准入 ----
   accessMode: 'whitelist', // 开源默认白名单
@@ -30,9 +36,13 @@ export const DEFAULTS = {
     //   mcp: { msg: '', mail: '', doc: '', todo: '', schedule: '', meeting: '', disk: '', contact: '' },
     //   quotaTokens: 0 }   // 0 = 跟随全局
   ],
+  // 白名单条目：{ userId, chatId, name }
+  //   老配置里是裸字符串（只有 id），normalize 会补成对象，不用手改。
+  //   chatId 是「发东西时该用的会话 id」，单聊下它可能跟 userId 不是一个值
+  //   （有的企业回调只给明文 UserID，加密接口不认），见 wecom/chatid.js。
   allow: {
-    users: [],             // 白名单成员 userid
-    groups: [],            // 白名单群 chatid（开放模式下自动登记）
+    users: [],             // 白名单成员
+    groups: [],            // 白名单群 { chatId, name }（开放模式下自动登记）
   },
   autoRegister: true,      // 开放模式下自动登记来过的群/人（切换白名单时名单现成）
 
@@ -217,18 +227,52 @@ function normalize(c) {
     }
     admins.push({ userid, name: String(a?.name || '').trim(), role, addedAt: Number(a?.addedAt) || Date.now(), mcp, quotaTokens: Number(a?.quotaTokens) || 0 })
   }
-  // 没有 owner 但有人：第一个提成 owner
-  if (!ownerTaken && admins.length) admins[0].role = 'owner'
+  // 没有 owner 就保持没有。
+  //
+  // 这里原来有一句「没有 owner 但有人：第一个提成 owner」。它造成了两个后果：
+  //   1. 主人永远删不掉 —— 删掉之后下一次 normalize（每次读写配置都会跑）
+  //      立刻把下一个人提成主人，看起来就是「删了又回来了」。
+  //   2. 降级无效 —— 把主人降成管理员，同样会被这句话再提回来。
+  // 「第一个管理员自动是主人」这个意图是对的，但它属于「新增管理员」那一刻的
+  // 决定（见 host.js 的 addAdmin），不该在每次读配置时重新裁决。
   c.admins = admins
   if (!Array.isArray(c.allow.users)) c.allow.users = []
   if (!Array.isArray(c.allow.groups)) c.allow.groups = []
-  // 也容忍 [{userid}] / [{id}] 这种对象写法（面板或脚本手滑时不会变成 "[object Object]"）
-  const asId = (v) => {
-    if (v && typeof v === 'object') return String(v.userid ?? v.id ?? v.chatId ?? v.value ?? '').trim()
-    return String(v ?? '').trim()
+  // 白名单条目统一成 { userId/chatId, name }，同时接受三种历史写法：
+  //   裸字符串 'JiYou'                       → { userId:'JiYou', chatId:'', name:'' }
+  //   [{ userid }] / [{ id }] / [{ userId }] → 取其中的 id
+  //   [{ userId, chatId, name }]             → 已经是新写法，原样补空字段
+  //
+  // 为什么不干脆继续存字符串：单聊的 userid 有时候发不了消息（明文 vs 加密），
+  // 得把「发东西时该用的会话 id」一起记下来。但**匹配永远用 userId**：
+  // 回调每次给的都是明文 userid，加密 chatId 是反推出来的、且拿不到反查路径。
+  const asUser = (v) => {
+    if (v && typeof v === 'object') {
+      const userId = String(v.userId ?? v.userid ?? v.id ?? v.value ?? '').trim()
+      return { userId, chatId: String(v.chatId ?? v.chatid ?? '').trim(), name: String(v.name ?? '').trim() }
+    }
+    return { userId: String(v ?? '').trim(), chatId: '', name: '' }
   }
-  c.allow.users = [...new Set(c.allow.users.map(asId).filter(Boolean))]
-  c.allow.groups = [...new Set(c.allow.groups.map(asId).filter(Boolean))]
+  const asGroup = (v) => {
+    if (v && typeof v === 'object') {
+      const chatId = String(v.chatId ?? v.chatid ?? v.id ?? v.groupId ?? '').trim()
+      return { chatId, name: String(v.name ?? v.groupName ?? '').trim() }
+    }
+    return { chatId: String(v ?? '').trim(), name: '' }
+  }
+  const dedupe = (list, keyOf) => {
+    const seen = new Set()
+    const out = []
+    for (const item of list) {
+      const k = keyOf(item)
+      if (!k || seen.has(k)) continue
+      seen.add(k)
+      out.push(item)
+    }
+    return out
+  }
+  c.allow.users = dedupe(c.allow.users.map(asUser).filter((u) => u.userId), (u) => u.userId)
+  c.allow.groups = dedupe(c.allow.groups.map(asGroup).filter((g) => g.chatId), (g) => g.chatId)
   c.accessMode = ACCESS_MODES.includes(c.accessMode) ? c.accessMode : 'whitelist'
   return c
 }
@@ -236,6 +280,20 @@ function normalize(c) {
 /** 面板拿到的配置：抹掉凭据细节，只留「配上没配上」 */
 export function publicConfig(c) {
   const out = deepClone(c)
+  // 白名单的匹配键是 userId / chatId。面板确实需要看到 chatId：
+  // /save 对数组是整体替换（见 merge），面板手里没有的字段存一次就没了 ——
+  // 而 chatId 是时间锚定好不容易攒出来的，丢了下次发图又得重算一遍。
+  // name 只是给人看的备注，一起带上，面板显示「阿巴阿巴」比一串密文友好。
+  out.allow = {
+    users: (Array.isArray(c.allow?.users) ? c.allow.users : []).map((u) =>
+      (typeof u === 'object'
+        ? { userId: u.userId, chatId: u.chatId || '', name: u.name || '' }
+        : { userId: String(u), chatId: '', name: '' })),
+    groups: (Array.isArray(c.allow?.groups) ? c.allow.groups : []).map((g) =>
+      (typeof g === 'object'
+        ? { chatId: g.chatId, name: g.name || '' }
+        : { chatId: String(g), name: '' })),
+  }
   out.admins = c.admins.map((a) => ({
     userid: a.userid,
     name: a.name,

@@ -15,9 +15,10 @@ import { fileURLToPath } from 'node:url'
 import { createHash, randomUUID } from 'node:crypto'
 
 import { loadConfig, saveConfig, publicConfig, merge, DATA_DIR } from './core/config.js'
+import { settleIdentity, clearIdentity, switchNotice, IDENTITY_KEY } from './core/identity.js'
 import { createLogger, recentLogs, redact, debugEnabled, setDebugEnabled } from './core/logger.js'
 import { fireAndForget } from './core/safe.js'
-import { record as recordActivity, recentEntries, chatStats, flushLog } from './core/activity.js'
+import { record as recordActivity, recentEntries, chatStats, flushLog, clearActivity } from './core/activity.js'
 import * as chatlog from './core/chatlog.js'
 import { resolveModel, listModels, ask as askModel } from './core/model.js'
 import { createConsolidator } from './memory/consolidate.js'
@@ -27,8 +28,10 @@ import { checkQuota, addUsage, tickMinute, usageSnapshot, resetUsage, estimateTo
 import { createWecomClient, WecomApiError, WecomUncertainError } from './wecom/client.js'
 import { createMcpClient, MCP_SERVICES, validateMcpUrl, probeService } from './wecom/mcp.js'
 import { diagnoseChatId } from './wecom/diagnose.js'
+import { noteInbound } from './wecom/chatid.js'
 import { createHub, WORKSPACE_TITLE } from './chat/hub.js'
-import { checkAccess, autoRegister, deniedReply } from './chat/access.js'
+import { checkAccess, autoRegister, deniedReply, userInAllow, groupInAllow } from './chat/access.js'
+import * as pending from './chat/pending.js'
 import { createMerger } from './chat/merge.js'
 import { createPlaceholder } from './chat/placeholder.js'
 import { createBackfill } from './chat/backfill.js'
@@ -63,8 +66,25 @@ const SILENCE = '[沉默]'
 export function apply(ctx) {
   const logger = createLogger({ dsh: ctx })
   const log = logger.child('core')
-  let cfg = loadConfig()
+  let cfg = settleAtBoot(loadConfig())
   const getConfig = () => cfg
+
+  /**
+   * 启动时先做一次身份对账：配置里记的 botId 和实际的 botId 不一致，
+   * 说明换了机器人 —— 上一台的管理员、白名单、会话记录全部作废。
+   *
+   * 为什么必须在启动时做而不是只在 /connect 里做：
+   *   用户可以手改 config.json、可以拷一份配置到另一台机器、也可以用旧的
+   *   备份覆盖回去。只有「每次读起来都对一遍」才能保证不会有上一台的身份
+   *   残留进来。清完立刻落盘，否则下次启动还会再清一遍。
+   */
+  function settleAtBoot(loaded) {
+    const r = settleIdentity(loaded)
+    if (!r.changed) return r.cfg
+    const saved = saveConfig(r.cfg)
+    log.warn(`换了机器人：${r.check.from || '（未记录）'} → ${r.check.to}。上一台的管理员、白名单、会话记录已清空，需要重新把自己加成主人。`)
+    return saved
+  }
   const secrets = createVault(ctx, log)
 
   // ---------- 人格与规则：注入到两个 preset 的提示词变量 ----------
@@ -660,6 +680,19 @@ export function apply(ctx) {
     }
     const { chat } = message
 
+    // 记下「这个明文 userid 是什么时候给我发消息的」。
+    // 有些企业的单聊 chat_id 不等于 userid（回调只给明文 UserID，加密接口不认），
+    // 要换算就得知道「刚才说话的是哪条会话」—— 靠会话列表里各会话的 last_msg_time
+    // 跟这个时间对齐（见 wecom/chatid.js）。必须在最前面记：
+    // 晚了就分不清这一批消息里哪条是对应回调的。
+    //
+    // 时间优先用回调里的 create_time（服务端钟，与会话列表同一套时钟），
+    // 本地 Date.now() 只在拿不到时兜底 —— 本机与服务器差几秒就会算错人。
+    if (chat.kind === 'dm') {
+      const serverAt = Number(message.createTime) || 0
+      noteInbound(chat.userId, serverAt || Date.now(), serverAt > 0)
+    }
+
     // 先鉴权再下附件。
     // 为什么要换顺序：以前是先下载解密再查白名单，开放模式下任何陌生人都能甩个
     // 20MB 文件触发下载和落盘。改成先判权限，没权限的连内容都不碰。
@@ -670,6 +703,20 @@ export function apply(ctx) {
       // 不给的话日志栏里这条拒绝是「没有来源」的，管理员根本看不出是哪个群被拦了。
       frame.__chatId = chat.chatId
       frame.__chatName = (chat.kind === 'group' ? chat.groupName : chat.displayName) || ''
+      // 记进待加名单：管理员在面板上点一下就放行了，不用让陌生人把 ID 抄给管理员，
+      // 也不用管理员再去翻日志。只记被拦下的（放行的人不需要出现在这里）。
+      // 群聊的 chatId 回调里直接给、天然可用；单聊的 chatId 此刻可能还是明文
+      // userid，先照记，等真正要发东西时由 chatid.js 按时间锚定换算。
+      try {
+        pending.recordPending({
+          kind: chat.kind === 'group' ? 'group' : 'user',
+          id: chat.kind === 'group' ? chat.chatId : chat.userId,
+          name: (chat.kind === 'group' ? chat.groupName : chat.displayName) || '',
+        })
+      } catch (error) {
+        // 待加名单是便利功能，写不进去不能连「回一句拒绝」都一起吞掉
+        log.warn(`待加名单没记上：${error.message}`)
+      }
       await replyTo(frame, deniedReply(chat, chat.userId))
       // 管理员还没绑定任何人的话，把首个私聊者的 ID 直接告诉他，方便填进面板
       return
@@ -936,6 +983,8 @@ export function apply(ctx) {
     guideDone: cfg.guideDone,
     accessMode: cfg.accessMode,
     admins: cfg.admins.length,
+    // 换过机器人就说一句，面板要显示给用户看 —— 不然他会以为「配置丢了」。
+    identitySwitch: switchNotice(cfg),
     vault: secrets.kind(),
     dataDir: DATA_DIR,
     // 自检：这三项以前只能靠翻 plugin.log 猜，面板上必须能直接看到
@@ -1055,9 +1104,66 @@ export function apply(ctx) {
     }
     return { ok: true, config: publicConfig(setConfig(next)) }
   })
+  /**
+   * 换机器人时把磁盘上「属于上一台机器人」的数据清掉。
+   *
+   * 只清跟「谁是谁」相关的：会话映射、聊天流水、进出记录、记忆、技能、用量、补拉水位。
+   * 不动这几样：
+   *   browser/    —— 抖音、B 站的登录态，跟企微机器人无关
+   *   placeholder —— 用户挑的预回复图，是他的偏好
+   *   video/      —— 下载缓存，重下就行但没必要删
+   *   asr.json    —— 本机语音服务配置
+   *   MCP 凭据    —— 那是「这个人配的地址」，实测要跟着管理员走，不跟着 botId
+   *
+   * 顺序有讲究：先把内存里的清掉，再删磁盘 —— 反过来的话，内存里那批会在下一次
+   * 落盘时把刚删掉的文件又写回来。
+   */
+  function clearIdentityData() {
+    const done = []
+    const failed = []
+    const step = (name, fn) => {
+      try { fn(); done.push(name) } catch (error) { failed.push(`${name}（${error.message}）`) }
+    }
+    step('会话映射', () => {
+      for (const [k] of sessionChat) { sessionChat.delete(k); mounted.delete(k) }
+      for (const sid of [...turnState.keys()]) turnState.delete(sid)
+      hub.forgetSessions()
+    })
+    step('补拉水位', () => {
+      backfill.reset()
+      backfill.flush()
+    })
+    step('聊天流水', () => chatlog.clearAll())
+    step('进出记录', () => clearActivity())
+    step('待加名单', () => pending.clearAll())
+    step('记忆', () => memory.clearAll())
+    step('技能', () => skills.clearAll())
+    step('提炼水位', () => consolidator.clearState())
+    step('用量', () => resetUsage())
+    return { done, failed }
+  }
+
   route('/connect', async (req) => {
     const body = await readBody(req)
-    if (body.botId) cfg = saveConfig({ ...cfg, botId: String(body.botId).trim() })
+    // 换机器人 = 换一整套身份。userid 的形态由「机器人归属谁创建」决定
+    // （成员建的给加密串、企业创建者建的给后台明文 UserID），同一企业在两种
+    // 机器人下看到的 userid 根本不是一套，甚至指向不同的人。所以这里不做
+    // 「尽量保留」—— 名字、偏好、模型留着，管理员/白名单/准入模式整体作废。
+    let switched = null
+    if (body.botId) {
+      const want = String(body.botId).trim()
+      if (want && want !== cfg.botId) {
+        const from = cfg.botId
+        const cleared = clearIdentity({ ...cfg, botId: want }, { reason: `机器人从 ${from || '（未记录）'} 换成 ${want}` })
+        cfg = saveConfig(cleared)
+        const purge = clearIdentityData()
+        switched = { from, to: want, notice: switchNotice(cfg), purge }
+        log.warn(`换了机器人：${from || '（未记录）'} → ${want}。上一台的管理员、白名单、会话记录已清空，需要重新把自己加成主人。`)
+        if (purge.failed.length) log.warn(`换机器人清数据时有几项没清掉：${purge.failed.join('；')}`)
+      } else if (want && !cfg[IDENTITY_KEY]) {
+        cfg = saveConfig({ ...cfg, [IDENTITY_KEY]: want })
+      }
+    }
     if (typeof body.secret === 'string' && body.secret.trim()) {
       await secrets.set(REF.secret, body.secret.trim())
       secretCache = body.secret.trim()
@@ -1065,7 +1171,7 @@ export function apply(ctx) {
     if (!cfg.enabled) cfg = saveConfig({ ...cfg, enabled: true })
     await stopConnection()
     const r = await startConnection()
-    return { ...r, ok: r.ok }
+    return { ...r, ok: r.ok, switched, notice: switched?.notice || switchNotice(cfg) }
   })
   route('/disconnect', async () => { await stopConnection(); return { ok: true } })
   route('/logs', (req) => ({ ok: true, rows: recentLogs(300), debug: debugEnabled() }))
@@ -1195,9 +1301,58 @@ export function apply(ctx) {
     const body = await readBody(req)
     return { ok: true, config: publicConfig(setConfig(addAdmin(body))) }
   })
+  // ---- 待加名单：陌生人给机器人发过消息、但还没进白名单的人/群 ----
+  // 记录发生在被拦下的那一刻（onInbound），这里只负责展示和放行。
+  // 放行 = 往 allow 里推一条 + 从待加名单里删掉，两步一起做：
+  // 只推不删的话，管理员会以为没生效又点一次。
+  route('/pending', () => ({ ok: true, items: pending.listPending() }))
+  route('/pending/add', async (req) => {
+    const body = await readBody(req)
+    const kind = body.kind === 'group' ? 'group' : 'user'
+    const id = String(body.id || '').trim()
+    if (!id) return { ok: false, message: '没有 id' }
+    if (kind === 'group') {
+      if (!groupInAllow(cfg, id)) {
+        cfg.allow.groups.push({ chatId: id, name: String(body.name || '').trim() })
+      }
+    } else {
+      if (!userInAllow(cfg, id)) {
+        cfg.allow.users.push({
+          userId: id,
+          name: String(body.name || '').trim(),
+        })
+      }
+    }
+    const next = setConfig(cfg)
+    pending.dropPending(kind, id)
+    log.info(`待加名单放行：${kind} ${body.name || id}`)
+    return { ok: true, config: publicConfig(next) }
+  })
+  route('/pending/drop', async (req) => {
+    const body = await readBody(req)
+    const kind = body.kind === 'group' ? 'group' : 'user'
+    const id = String(body.id || '').trim()
+    if (!id) return { ok: false, message: '没有 id' }
+    pending.dropPending(kind, id)
+    return { ok: true, items: pending.listPending() }
+  })
   route('/admin/remove', async (req) => {
     const body = await readBody(req)
-    return { ok: true, config: publicConfig(setConfig(removeAdmin(body.userid))) }
+    const uid = String(body.userid || '').trim()
+    const wasOwner = cfg.admins.some((a) => a.userid === uid && a.role === 'owner')
+    const next = setConfig(removeAdmin(uid))
+    return {
+      ok: true,
+      config: publicConfig(next),
+      // 删掉的是主人时明确说一句：不是「删不了」，是「删了之后没有主人了」。
+      message: wasOwner ? '主人已移除。现在这台机器人没有主人，主人档位的工具（碰本机文件、开浏览器）暂时谁都用不了 —— 重新加一个管理员并设为主人即可。' : '',
+    }
+  })
+  route('/admin/update', async (req) => {
+    const body = await readBody(req)
+    const { warns } = await updateAdmin(body)
+    const next = setConfig(cfg)
+    return { ok: true, config: publicConfig(next), ...(warns.length ? { warning: warns.join('；') } : {}) }
   })
   route('/admin/mcp', async (req) => {
     const body = await readBody(req)
@@ -1454,13 +1609,68 @@ export function apply(ctx) {
     const userid = String(body.userid || '').trim()
     if (!userid) throw new Error('要填 userid')
     if (cfg.admins.some((a) => a.userid === userid)) throw new Error('这个 userid 已经在管理员里了')
+    // 「第一个管理员默认是主人」这个决定放在这里 —— 新增的那一刻裁决一次。
+    // 不放在 normalize 里：那样每次读配置都会重新裁决，主人就永远删不掉。
     const role = body.role === 'owner' && !cfg.admins.some((a) => a.role === 'owner') ? 'owner' : 'admin'
     cfg.admins.push({ userid, name: String(body.name || '').trim(), role, addedAt: Date.now(), mcp: {}, quotaTokens: 0 })
-    if (role === 'owner') { /* 第一个 owner */ }
     return cfg
   }
+
+  /**
+   * 改一个管理员（现在只用来换 userid / 改称呼 / 升降主人）。
+   *
+   * 为什么需要：userid 是身份，一旦填错（比如把明文后台 ID 当成加密 userid 填进来），
+   * 原来只能删了重加 —— 但主人那行既没有删除按钮、删了又会被自动提回来，
+   * 于是彻底改不了。改成「能原地改」就不用绕。
+   *
+   * 换 userid 时必须一起把 MCP 凭据搬过去：凭据的 ref 是按 userid 哈希算的
+   * （mcpRef(service, userid)），只改名单不搬凭据，等于把地址丢了。
+   */
+  async function updateAdmin(body) {
+    const from = String(body.userid || '').trim()
+    const nextId = String(body.nextUserid ?? '').trim() || from
+    const target = cfg.admins.find((a) => a.userid === from)
+    if (!target) throw new Error('没这个管理员')
+    if (nextId !== from && cfg.admins.some((a) => a.userid === nextId)) throw new Error('这个 userid 已经在管理员里了')
+
+    const warns = []
+    if (nextId !== from) {
+      for (const service of MCP_SERVICES.map((s) => s.id)) {
+        if (!target.mcp?.[service]) continue
+        // 凭据库里的那条也要搬，否则新 userid 拿着旧地址读不到
+        try {
+          const oldRef = mcpRef(service, from)
+          const val = await secrets.resolve(oldRef)
+          if (val) {
+            await secrets.set(mcpRef(service, nextId), val)
+            await secrets.unset(oldRef)
+          }
+        } catch (error) {
+          warns.push(`${service} 的凭据没搬过去（${error.message}），可能要在面板里重填一次`)
+        }
+      }
+      target.userid = nextId
+    }
+    if (body.name !== undefined) target.name = String(body.name || '').trim()
+
+    // 主人只有一个：给某个管理员设成主人时，别人的主人身份自动降级。
+    // 不这样处理的话会出现两个主人，而 isOwner 只认 role === 'owner' 的第一个，
+    // 面板上却显示两行「主人」。
+    if (body.role === 'owner' && target.role !== 'owner') {
+      for (const a of cfg.admins) if (a.userid !== target.userid && a.role === 'owner') a.role = 'admin'
+      target.role = 'owner'
+    } else if (body.role === 'admin' && target.role === 'owner') {
+      target.role = 'admin'
+    }
+    return { warns }
+  }
+
   function removeAdmin(userid) {
-    cfg.admins = cfg.admins.filter((a) => a.userid !== userid)
+    const uid = String(userid || '').trim()
+    // 主人能删了。删完之后这台机器人没有主人：主人档位的工具（碰本机文件、
+    // 开浏览器）谁也用不了，直到有人重新把自己加成主人 —— 这是安全的默认，
+    // 比「自动把下一个人提成主人」安全得多。
+    cfg.admins = cfg.admins.filter((a) => a.userid !== uid)
     return cfg
   }
   function setAdminMcp(userid, service, url) {

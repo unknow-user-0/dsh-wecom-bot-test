@@ -11,14 +11,17 @@
 //   2. msg 服务连得上吗、会话列表长什么样
 //   3. 最关键的一条 —— 这个企业的单聊 chat_id 到底等不等于 userid
 //      · 相等：什么都不用做（大多数企业）
-//      · 不相等：插件会在报 40073 时自动去通讯录换（见 chatid.js）
-//        但这条兜底要求配了 contact 服务，所以这里必须真的试一次换算，
+//      · 不相等：插件会在报 40073 时自动按时间锚定算出来（见 chatid.js）。
+//        锚定要用「这个人刚才给我发消息的时间」，所以这里必须真算一次，
 //        而不是只说「可能需要」—— 用户要的是「我现在到底能不能发」。
 //
-// 只读：只列会话、只查通讯录，一条消息都不发。
+// 只读：只列会话，一条消息都不发。
 
-import { lookupChatId, resetChatIdCache } from './chatid.js'
+import { lookupChatId, resetChatIdCache, inboundAtOf } from './chatid.js'
 import { asLog } from '../core/safe.js'
+
+/** 锚定记录的有效期：跟 chatid.js 里的 SEEN_TTL_MS 对齐，10 分钟 */
+const ANCHOR_TTL_MS = 10 * 60 * 1000
 
 /** 企微加密 userid 的形态：w 开头、20 位以上 base64url */
 const ENCRYPTED = /^w[A-Za-z0-9_-]{20,}$/
@@ -96,7 +99,6 @@ export async function diagnoseChatId({ cfg, mcpFor, log: logRaw } = {}) {
 
   // ---------- 2. msg 服务 ----------
   const hasMsg = Boolean(owner?.mcp?.msg)
-  const hasContact = Boolean(owner?.mcp?.contact)
   add(hasMsg ? 'ok' : 'err', hasMsg ? 'msg 服务配了' : 'msg 服务没配',
     hasMsg ? '' : '发图、发文件、读群历史都要它。面板「用户 → 配置 MCP」里把 msg 填上。')
   if (!hasMsg) {
@@ -162,7 +164,11 @@ export async function diagnoseChatId({ cfg, mcpFor, log: logRaw } = {}) {
 
   // 真的试一次换算 —— 用户要的不是「可能需要」，是「我现在到底能不能发」
   if (ownerForm === 'plain') {
-    resetChatIdCache()
+    // 只清换算结果，保留「这个人刚发过消息」的记录：
+    // 排查要拿那条记录去复算，清掉就等于先把证据擦了再验尸。
+    resetChatIdCache({ keepSeen: true })
+    const noted = inboundAtOf(ownerId)
+    const notedAge = noted ? Date.now() - noted.at : -1
     let real = ''
     try {
       real = await lookupChatId(ownerId, { mcpFor, log })
@@ -172,15 +178,15 @@ export async function diagnoseChatId({ cfg, mcpFor, log: logRaw } = {}) {
     data.conversion = { from: maskId(ownerId), to: real ? maskId(real) : '', ok: Boolean(real) }
     if (real) {
       const back = hitFor(real)
-      add('ok', '能自动换算过去，发图发文件会自动走这条路',
-        `通讯录里 ${maskId(ownerId)} 对应的是 ${maskId(real)}。\n` +
+      add('ok', '能自动算出来，发图发文件会自动走这条路',
+        `按消息时间锚定算出来的是 ${maskId(real)}。\n` +
         (back ? '而且这个 chat_id 就在会话列表里 —— 对得上。' : '（这个 chat_id 暂时不在会话列表里，等他发过一条消息就会出现。）') +
-        '\n插件平时不会多查一次：只有企微回「非法的 chat_id」时才换，换完就记住。')
+        '\n插件平时不会多算一次：只有企微回「非法的 chat_id」时才算，算完就记住。')
     } else {
-      add('err', hasContact ? '换算不出来，图和文件会发不出去' : '换算不出来：没配 contact 服务',
-        hasContact
-          ? '通讯录查询没有唯一命中（可能这个人不在通讯录、或者管理员 userid 填的不是企微后台那个真正的 UserID）。'
-          : '这个企业的单聊会话 ID 和 userid 不是一个值，而插件要靠 contact 服务去查真实 ID。\n去面板「用户 → 配置 MCP」把 contact 填上，再回来点一次检查。')
+      add('err', '算不出来，图和文件会发不出去',
+        notedAge >= 0 && notedAge < ANCHOR_TTL_MS
+          ? '插件记得这个人刚发过消息，但会话列表里对不上时间 —— 可能是服务器与本地时钟差得比较多。\n把「日志」打开详细日志，再让他发一条消息，就能看到具体差了多少。'
+          : '插件不知道这个人最近什么时候发过消息，没法按时间锚定。\n让他给机器人发一条私信，再回来点一次检查。')
     }
   } else {
     add('warn', '这个企业给的是加密 userid，但会话列表里没有它',

@@ -37,10 +37,10 @@ const SERVICES = [
 ]
 const CONFIG = {
   enabled: true, longTasks: true, setupDone: true, guideDone: true,
-  botName: '海棠', botId: 'aibXs8HvlkLQsTWGrYhTA_cw8RFC1m05nAi',
+  botName: '海棠', botId: 'aibFAKEAAAAAAAAAAAAAAAAAAAAAAAA',
   accessMode: 'whitelist',
-  admins: [{ userid: 'wofL_hCgAAJ5l8Bm66pquN28rQ76vQWg', name: '老大', role: 'owner', addedAt: now - 86400e3, quotaTokens: 0, mcp: { msg: true, mail: false, doc: true, todo: false, schedule: false, meeting: false, disk: true, contact: false } }],
-  allow: { users: ['wofL_hCgAAJ5l8Bm66pquN28rQ76vQWg', 'zhangsan'], groups: ['wrABC123'] },
+  admins: [{ userid: 'woFAKEAAAA1111BBBB2222CCCC3333', name: '老大', role: 'owner', addedAt: now - 86400e3, quotaTokens: 0, mcp: { msg: true, mail: false, doc: true, todo: false, schedule: false, meeting: false, disk: true, contact: false } }],
+  allow: { users: ['woFAKEAAAA1111BBBB2222CCCC3333', 'zhangsan'], groups: ['wrABC123'] },
   autoRegister: false,
   workspaceDir: 'C:\\Users\\Haha\\WeComBot\\chats',
   merge: { enabled: true, waitSec: 2.5, maxSec: 8, groupWaitSec: 5, groupMaxSec: 15, placeholderOn: true, placeholder: 'emmm...' },

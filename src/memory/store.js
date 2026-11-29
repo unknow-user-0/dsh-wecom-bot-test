@@ -330,3 +330,16 @@ export function recallLog(limit = 50) {
 }
 
 export function reload() { db = load() }
+
+/**
+ * 换机器人时把记忆整体清掉。
+ *
+ * 记忆是「关于谁」的东西 —— 上一台机器人的主人、群友、说过的话，
+ * 在新机器人下一句都不能留：新机器人可能属于另一个人，把旧记忆喂给模型
+ * 等于让它在陌生人面前复述前一个人的私事。
+ * 落盘失败要上抛，让调用方知道没清干净（和 save 的口径一致）。
+ */
+export function clearAll() {
+  db = { items: [], recallLog: [] }
+  save(db)
+}

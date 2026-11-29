@@ -1,30 +1,106 @@
 // 单聊 chat_id 的换算
 //
-// 为什么需要这个文件（2026-11-28 真机踩出来的）：
+// 为什么需要这个文件（2026-11-28/29 真机踩出来的）：
 //   企微单聊的回调里没有 chatid，只有 from.userid，所以插件一直拿 from.userid 当单聊的 chat_id。
 //   这在很多企业里是对的 —— 但那是因为那些企业回调给的 from.userid 本身就是加密串。
 //   机器人由「企业创建者」创建时，回调给的是后台明文 UserID（形如 JiYou），
 //   而 message_aibot_send / chat_messages_list 要的是加密串，照原样传就 40073「非法的 chat_id」。
 //   症状很迷惑：文字全好（走 aibot_respond_msg + req_id，压根不碰 chat_id），图片和文件全挂。
 //
-// 怎么换算（本机和另一台机器都验证过）：
-//   contact_users_search({ keywords: [明文] }) 命中的那个 user.userid，就是该会话的 chat_id。
-//   反过来查不了（拿加密串查通讯录命中 0 条），所以这条链是单向的。
+// 怎么算出来（换过两次方案，前两次都是错的，记在这儿免得再走回去）：
+//
+//   ✗ 一开始想「拿明文 userid 拼 URL / 查通讯录」。contact_users_search 是按【当前备注名】
+//     模糊搜的，返回的 matched_keywords 只是把查询词原样回显 —— 看着像「命中了这个字段」，
+//     其实什么也没校验。实测：海棠那套凭据下 JiYou 被匹配成「季游」（另一个人，图就发错人了）；
+//     珊瑚那套凭据下，那个人改过备注名（流明 → 阿巴阿巴），JiYou 直接 0 条。
+//     两个方向都不可用，而且发错人比发不出去严重得多。
+//
+//   ✓ 现在用时间锚定：message_aibot_sessions_list 里每个会话带 last_msg_time。
+//     回调里带 create_time（同一条消息在服务端的时间戳），两个时间出自同一个钟，
+//     所以「给我发消息的那个会话」的 last_msg_time 会跟我这条消息的 create_time 落在同一秒。
+//     实测：回调 at = 09:30:52，会话列表里那个人最后消息 09:30:49，是同一个人（通讯录反查验证过）。
+//
+//     判据是「取最后消息最接近我这条消息、且不晚于我这条消息」的那个会话 ——
+//     不是「取列表最新的」。因为我处理期间别人可能又说了话，最新那条就换成别人了。
+//
+//     时间从哪来很关键：优先用回调里的 create_time（服务端钟），拿不到才退回本地 Date.now()。
+//     用本地钟的话，本地与服务器差几秒就会算错，所以那种情况下窗口要放宽、判断要更保守。
 //
 // 三条纪律：
-//   1. 只在真撞上 40073 之后才查 —— 正常企业零额外请求，行为和以前一模一样。
-//   2. 必须「只命中一个」且 matched_keywords 精确包含查询值才采用。
-//      绝不按名字模糊匹配：发错人比发不出去严重得多。
-//   3. 查不到就如实报错，不猜、不改用别的会话发。
+//   1. 只在对不上之后才算 —— 正常企业（chat_id 本来就等于 userid）零额外请求，行为和以前一模一样。
+//   2. 必须唯一且明显更近；两个候选挨得太近就算分不清，不猜。绝不按名字猜。
+//   3. 算不出来就如实报错，不猜、不改用别的会话发。
 
 import { asLog } from '../core/safe.js'
 
-/** 同一个明文 ID 换算出来的结果，进程内记住就够了 —— 一次失败重试的代价远小于落盘复杂度 */
+/**
+ * 明文 userid → 真实 chat_id。
+ * 一个进程内记住就够了：这个值在企业里是稳定的，一次失败重试的代价远小于落盘复杂度。
+ */
 const cache = new Map()
 
-/** 测试用：清掉缓存 */
-export function resetChatIdCache() {
+/**
+ * 明文 userid → 最近一次「他给我发消息」的时间。
+ * withTime 表示这个时间是服务端给的（回调 create_time），否则是本地 Date.now()。
+ * 为什么要区分：服务端时间跟会话列表出自同一个钟，判断可以收紧；
+ * 本地时间有钟差，必须放宽窗口，否则正常也会算不出来。
+ */
+const seen = new Map()
+
+/** 多久没说话就不留着了 —— 只影响锚定，不影响 cache */
+const SEEN_TTL_MS = 10 * 60 * 1000
+
+/**
+ * 锚定窗口：会话的最后消息时间离「我这条消息」多远以内还算候选。
+ * 60 秒是个宽松上限 —— 真正起区分作用的是下面「必须唯一且明显更近」。
+ */
+const WINDOW_MS = 60 * 1000
+
+/**
+ * 两个候选的最后消息时间差不到这么多，就算分不清，宁可不算。
+ * 3 秒是这么来的：last_msg_time 只到秒，两个人几乎同时说话时靠时间根本分不开。
+ */
+const AMBIGUOUS_MS = 3000
+
+/**
+ * 容忍「候选会话比我这条消息还晚」多少毫秒。
+ * 时间都来自服务端（create_time 与 last_msg_time）时，理论上同一秒，
+ * 给 1 秒是挡秒级截断的边角；用本地钟时必须给到 5 秒，否则钟慢一点就全废。
+ */
+const SKEW_SERVER_MS = 1000
+const SKEW_LOCAL_MS = 5000
+
+/**
+ * 清掉进程内的记忆。
+ *
+ * keepSeen：只清「换算结果」，保留「这个人刚才发过消息」的记录。
+ * 排查功能需要后者 —— 它要拿那条记录去复算一次，把 seen 一起清了就等于
+ * 先把证据擦了再验尸，永远算出「不知道他什么时候说过话」。
+ */
+export function resetChatIdCache({ keepSeen = false } = {}) {
   cache.clear()
+  if (!keepSeen) seen.clear()
+}
+
+/**
+ * 收到一条私聊消息时记一笔。
+ *
+ * @param {string} plain 回调里的 from.userid
+ * @param {number} at 这条消息在服务端的时间（回调 create_time × 1000）；拿不到就传本地时间
+ * @param {boolean} [serverTime] at 是不是服务端时钟给的
+ */
+export function noteInbound(plain, at, serverTime = false) {
+  const key = String(plain || '').trim()
+  if (!key) return
+  const t = Number(at)
+  seen.set(key, { at: Number.isFinite(t) && t > 0 ? t : Date.now(), serverTime: Boolean(serverTime) })
+  const cut = Date.now() - SEEN_TTL_MS
+  for (const [k, v] of seen) if (v.at < cut) seen.delete(k)
+}
+
+/** 测试/排查用：这个明文 userid 的锚定信息（没有则 null） */
+export function inboundAtOf(plain) {
+  return seen.get(String(plain || '').trim()) || null
 }
 
 /**
@@ -40,54 +116,119 @@ export function isInvalidChatId(error) {
 }
 
 /**
+ * 把「YYYY-MM-DD HH:mm:ss」按本地时间解析成毫秒。
+ * 企微这个字段没有时区标记，实测与本地时间一致（09:30:49 对应本地 09:30:49）。
+ */
+function localTime(text) {
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2}):(\d{2})$/.exec(String(text ?? '').trim())
+  if (!m) return NaN
+  const ms = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])).getTime()
+  return Number.isFinite(ms) ? ms : NaN
+}
+
+/**
+ * 按时间锚定算出真实的单聊 chat_id。
+ *
+ * @param {object} o
+ * @param {string} o.plain 回调里的 from.userid（明文）
+ * @param {number} [o.at]  这条消息的服务端时间；不传就用 noteInbound 记的
+ * @param {Function} o.mcpFor
+ * @param {Function} [o.log]
+ * @returns {Promise<string>} 算出来返回 chat_id；算不准返回空串
+ */
+export async function anchorChatId({ plain, at, mcpFor, log: logRaw } = {}) {
+  const log = asLog(logRaw)
+  const key = String(plain || '').trim()
+  if (!key) return ''
+
+  const noted = seen.get(key)
+  const when = Number(at) || noted?.at || Date.now()
+  // 有 create_time 就按服务端钟判；退回本地钟时必须放宽
+  const serverTime = noted?.serverTime !== false && (Boolean(at) || noted?.serverTime === true)
+  const skew = serverTime ? SKEW_SERVER_MS : SKEW_LOCAL_MS
+
+  const msg = await mcpFor?.('msg')
+  if (!msg) {
+    log('warn', '会话 ID 对不上，但没配 MCP 的 msg 服务，没法算出真实会话 ID。去面板「用户 → 配置 MCP」把 msg 填上。')
+    return ''
+  }
+
+  let list
+  try {
+    list = await msg.call('message_aibot_sessions_list', {})
+  } catch (error) {
+    log('warn', `列会话列表换会话 ID 失败：${error?.message || error}`)
+    return ''
+  }
+
+  const sessions = Array.isArray(list?.sessions) ? list.sessions : []
+  const singles = sessions.filter((s) => String(s?.chat_type || '') === 'single')
+
+  const cand = []
+  for (const s of singles) {
+    const id = String(s?.chat_id || '').trim()
+    const ts = localTime(s?.last_msg_time)
+    if (!id || !Number.isFinite(ts)) continue
+    // 比「我这条消息」还晚 → 那是别人后来的消息，不是我在回的那个会话
+    if (ts > when + skew) continue
+    // 太旧 → 跟这条消息没关系
+    if (when - ts > WINDOW_MS) continue
+    cand.push({ id, ts, gap: when - ts, name: String(s?.chat_name || ''), raw: String(s?.last_msg_time || '') })
+  }
+  // 越接近「我这条消息」排越前（gap 越小越靠前）
+  cand.sort((a, b) => a.gap - b.gap)
+
+  if (cand.length === 0) {
+    const newest = singles[0]
+    log('warn',
+      `算会话 ID：${WINDOW_MS / 1000} 秒内没有会话的消息时间对得上，算不出来。` +
+      (newest ? `会话列表里最新一条是「${newest.chat_name || '?'}」(${newest.last_msg_time || '无时间'})。` : '会话列表里没有单聊。') +
+      ' 通常是这个人还没跟机器人说过话，或者服务器与本地时区差得比较多。')
+    return ''
+  }
+
+  // 去重：同一个会话可能被列多次（理论上不会，防一手）
+  const uniq = []
+  for (const one of cand) if (!uniq.some((u) => u.id === one.id)) uniq.push(one)
+
+  if (uniq.length > 1) {
+    const gap = uniq[1].gap - uniq[0].gap
+    if (gap < AMBIGUOUS_MS) {
+      log('warn',
+        `算会话 ID：有两个单聊的消息时间几乎一样（只差 ${Math.round(gap / 1000)} 秒），分不清是在回谁，不敢猜。` +
+        ` 会话：「${uniq[0].name || '?'}」${uniq[0].raw} 与「${uniq[1].name || '?'}」${uniq[1].raw}。等一个人单独再发一条。`)
+      return ''
+    }
+    log('info', `算会话 ID：有 ${uniq.length} 个候选会话，取更贴近我这条消息的那个（比第二个近 ${Math.round(gap / 1000)} 秒）。`)
+  }
+
+  const best = uniq[0]
+  log('info', `会话 ID 按时间锚定算出来了：${key} → ${best.id}（会话「${best.name || '?'}」，最后消息 ${best.raw}）`)
+  return best.id
+}
+
+/**
  * 把明文 userid 换成真正的单聊 chat_id。
  * @param {string} plain 回调里拿到的 from.userid
  * @param {object} o
  * @param {Function} o.mcpFor  取 MCP 客户端
  * @param {Function} [o.log]
+ * @param {number} [o.at]  这条消息的服务端时间（不传用 noteInbound 记的）
  * @returns {Promise<string>} 换算结果；查不到返回空串（调用方据此决定怎么报错）
  */
-export async function lookupChatId(plain, { mcpFor, log: logRaw } = {}) {
-  const log = asLog(logRaw)
+export async function lookupChatId(plain, { mcpFor, log: logRaw, at } = {}) {
   const key = String(plain || '').trim()
   if (!key) return ''
   const hit = cache.get(key)
   if (hit) return hit
 
-  const contact = await mcpFor?.('contact')
-  if (!contact) {
-    log('warn', '会话 ID 不对，但没配 MCP 的 contact 服务，没法把 userid 换成会话 ID。去面板「用户 → 配置 MCP」把 contact 填上。')
-    return ''
-  }
-
-  let r
-  try {
-    r = await contact.call('contact_users_search', { keywords: [key] })
-  } catch (error) {
-    log('warn', `查通讯录换会话 ID 失败：${error?.message || error}`)
-    return ''
-  }
-
-  const users = Array.isArray(r?.users) ? r.users : []
-  if (users.length !== 1) {
-    log('warn', `查通讯录换会话 ID：命中 ${users.length} 条，不敢用（只接受唯一命中）。`)
-    return ''
-  }
-  const one = users[0]
-  const matched = Array.isArray(one?.matched_keywords) ? one.matched_keywords.map(String) : []
-  const exact = matched.includes(key) || String(one?.userid || '') === key
-  if (!exact) {
-    log('warn', `查通讯录换会话 ID：命中的是「${one?.name || '?'}」（matched_keywords=${matched.join('、') || '空'}），和要查的 ${key} 对不上，不敢用。`)
-    return ''
-  }
-
-  const real = String(one?.userid || '').trim()
-  if (!real) {
-    log('warn', '查通讯录换会话 ID：命中了但没有 userid 字段。')
-    return ''
+  const real = await anchorChatId({ plain: key, at, mcpFor, log: logRaw })
+  if (!real) return ''
+  if (real === key) {
+    // 算出来就是它自己，说明这个企业本来就没问题 —— 不值得记，也不值得多说什么
+    return real
   }
   cache.set(key, real)
-  log('info', `会话 ID 换算好了：${key} → ${real}（这个企业的单聊 chat_id 不是 userid）`)
   return real
 }
 
@@ -120,7 +261,7 @@ export async function withChatId(run, { chatId, mcpFor, log: logRaw, what = '发
     if (!isInvalidChatId(error)) throw error
     const real = await lookupChatId(chatId, { mcpFor, log: logRaw })
     if (!real || real === chatId) throw error
-    log('info', `${what}：这个企业的单聊会话 ID 和 userid 不是一个值，已换成 ${real} 重试。`)
+    log('info', `${what}：这个企业的单聊会话 ID 和 userid 不是一个值，已按时间锚定算成 ${real} 重试。`)
     const r = await run(real)
     if (note) {
       note.chatId = real

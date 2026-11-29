@@ -142,3 +142,17 @@ export function prune(keepDays = 14) {
   const cutoff = dayKey(new Date(Date.now() - keepDays * 86400_000))
   for (const day of days()) if (day < cutoff) dropDay(day)
 }
+
+/**
+ * 换机器人时清空全部流水。
+ *
+ * 先清内存里那批 —— 它们是上一台机器人的对话，留着的话下一次 flush
+ * 会照常写进新机器人的日志里（persist 只看 bufDay，不看配置）。
+ * 顺序必须是「先丢 buf 再删文件」：反过来的话，删完文件 buf 又会被写回来。
+ */
+export function clearAll() {
+  if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined }
+  buf = []
+  bufDay = dayKey()
+  for (const day of days()) dropDay(day)
+}

@@ -2,6 +2,7 @@
 //
 // 企微 aibot_msg_callback 的 body 只有这些字段（协议事实，文档 path/101463）：
 //   msgid / aibotid / chatid(仅群) / chattype: single|group / from.userid / msgtype / text.content
+//   create_time（这条消息在服务端的时间）
 //   image|file|video: { url, aeskey, filename? }
 //   voice: { content? }（语音转文字有时给）
 //
@@ -13,6 +14,9 @@
 //      剥离必须先精确匹配配置里的名字，匹配不上才退到「第一个 @ 后到空白」，
 //      并且要求名字至少 2 个字 —— 否则 @李老师说 会被剥成 老师说。
 //   3. chattype=single 时**没有 chatid**，单聊的会话标识就是 from.userid
+//      （有些企业这个值是加密串，直接能用；另一些企业给的是后台明文 UserID，
+//        加密接口不认，得靠 create_time 去会话列表里对齐出真正的 chat_id ——
+//        见 wecom/chatid.js 与下面的 createTimeOf）
 
 import { mediaDecrypt, sniffImageMime, sniffFileExt, imageExt, fitImageToBudget, looksLikeImage, looksLikeVideo } from '../wecom/media.js'
 
@@ -106,8 +110,26 @@ export function normalizeInbound(frame, { botName = '' } = {}) {
     reqId: frame.headers?.req_id || '',
     msgtype,
     mentionName,
+    createTime: createTimeOf(body),
     raw: body,
   }
+}
+
+/**
+ * 回调里这条消息在【服务端】的时间（毫秒）。
+ *
+ * 为什么要它：单聊的 chat_id 得靠「会话列表里各会话的最后消息时间」去对齐，
+ * 用本地 Date.now() 对齐会受本机与服务器钟差影响（差几秒就可能对不上、甚至对错人）。
+ * create_time 与会话列表的 last_msg_time 出自同一个钟，拿它对最稳。
+ *
+ * 企微这个字段实测是毫秒；也见过秒级的写法，所以小于 1e12 的一律当秒补成毫秒。
+ * 拿不到就返回 0，调用方自己退回本地时间。
+ */
+function createTimeOf(body) {
+  const raw = body?.create_time ?? body?.createTime ?? body?.msg_time ?? body?.msgtime
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return n < 1e12 ? Math.round(n * 1000) : Math.round(n)
 }
 
 /**

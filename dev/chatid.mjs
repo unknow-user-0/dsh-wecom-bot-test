@@ -1,6 +1,6 @@
 // 单聊 chat_id 换算的回归测试
 //
-// 背景（2026-11-28 真机踩出来的）：企微单聊回调只给 from.userid，没有 chatid，
+// 背景（2026-11-28/29 真机踩出来的）：企微单聊回调只给 from.userid，没有 chatid，
 // 插件一直拿它当 chat_id。多数企业这两个值是同一个（都是加密串），
 // 但机器人由「企业创建者」创建时，回调给的是后台明文 UserID（形如 JiYou），
 // 加密接口不认，报 40073「非法的 'chat_id'」。
@@ -8,19 +8,29 @@
 // 文字不受影响是因为走 aibot_respond_msg + req_id，压根不碰 chat_id；
 // 图片/文件/历史全挂，因为它们都得传 chat_id。
 //
-// 这个文件守住四件事：
+// 换算方案换过三次，前两次都被真机否掉，这个文件守住现在的结论：
+//   ✗ 按名字查通讯录：contact_users_search 按「当前备注名」模糊搜，
+//     matched_keywords 只是回显查询词。海棠凭据下 JiYou 被匹配成另一个人（发错人），
+//     珊瑚凭据下那个人改过名，JiYou 直接 0 条。
+//   ✓ 时间锚定：会话列表每条带 last_msg_time。我收到 A 消息的那一刻，
+//     A 那个会话的 last_msg_time 必然就在这一刻附近 —— 这是因果关系，不是猜测。
+//     注意是「离我收到时间最近」，不是「最新」：A 说完 B 又说，取最新就发给 B。
+//
+// 这个文件守住五件事：
 //   1. 40073 认得出来（且不和别的错误混淆）
-//   2. 只在真撞上 40073 时才查通讯录，正常路径零额外请求
-//   3. 换算必须「唯一命中 + 精确匹配」，宁可失败也不发错人
+//   2. 只在真撞上 40073 时才去算，正常路径零额外请求
+//   3. 锚定必须「唯一且明显更近」，宁可失败也不发错人
 //   4. 换到了就重试一次并成功；换不到就把原错误往上抛
+//   5. 别的模块不许各写一份换算
 
-let pass = 0, fail = 0
+let pass = 0
+let fail = 0
 function ok(cond, name, extra = '') {
   if (cond) { pass += 1; console.log(`✅ ${name}`) }
   else { fail += 1; console.log(`❌ ${name}${extra ? ' → ' + extra : ''}`) }
 }
 
-const { isInvalidChatId, lookupChatId, withChatId, resetChatIdCache } = await import('../src/wecom/chatid.js')
+const { isInvalidChatId, lookupChatId, withChatId, resetChatIdCache, noteInbound, inboundAtOf, anchorChatId } = await import('../src/wecom/chatid.js')
 
 const silent = () => {}
 
@@ -32,8 +42,18 @@ function err(message, code) {
 
 const E40073 = () => err(`非法的 'chat_id', 请重新检查'chat_id'的值是否正确 (callid: 1795869412304263247770539)`, 40073)
 
-/** 假 contact 服务：按配置返回命中结果，并记下被查了几次 */
-function makeContact({ users = [], throwIt = null } = {}) {
+/** 把毫秒转成企微那种「YYYY-MM-DD HH:mm:ss」本地时间 */
+function stamp(ms) {
+  const d = new Date(ms)
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+}
+
+/**
+ * 假 msg 服务：给一份会话清单，记下被调了几次。
+ * sessions 里每项 { id, name, at(毫秒), type }
+ */
+function makeMsg({ sessions = [], throwIt = null } = {}) {
   const calls = []
   return {
     calls,
@@ -41,22 +61,35 @@ function makeContact({ users = [], throwIt = null } = {}) {
       async call(name, args) {
         calls.push({ name, args })
         if (throwIt) throw throwIt
-        return { users, users_count: users.length, errcode: 0, errmsg: 'ok' }
+        return {
+          sessions: sessions.map((s) => ({
+            chat_id: s.id,
+            chat_name: s.name || '',
+            chat_type: s.type || 'single',
+            last_msg_time: stamp(s.at),
+          })),
+          sessions_count: sessions.length,
+          errcode: 0,
+          errmsg: 'ok',
+        }
       },
     },
   }
 }
 
-function makeMcpFor({ contact = null } = {}) {
+function makeMcpFor({ msg = null } = {}) {
   const asked = []
   const fn = async (service) => {
     asked.push(service)
-    if (service === 'contact') return contact
+    if (service === 'msg') return msg
     return null
   }
   fn.asked = asked
   return fn
 }
+
+const NOW = Date.now()
+const SEC = 1000
 
 // ────────────────────────────────────────────────────────────
 // 一、40073 的识别面
@@ -73,98 +106,203 @@ function makeMcpFor({ contact = null } = {}) {
   ok(!isInvalidChatId(err('对方不是你的好友')), '别的业务错误不算')
   ok(!isInvalidChatId(err('非法的 userid')), '非法的 userid 不算（是另一回事）')
   ok(!isInvalidChatId(err('网络超时')), '网络错误不算')
-  ok(!isInvalidChatId(err('invalid media_id', 40007)), '40007（media_id 不对）不算 —— 那是另一类错，别拿通讯录去救')
+  ok(!isInvalidChatId(err('invalid media_id', 40007)), '40007（media_id 不对）不算 —— 那是另一类错，别拿锚定去救')
 }
 
 // ────────────────────────────────────────────────────────────
-// 二、换算本身：唯一命中 + 精确匹配才采用
+// 二、noteInbound：记「这个人什么时候给我发过消息」
 // ────────────────────────────────────────────────────────────
 {
   resetChatIdCache()
-  const c = makeContact({
-    users: [{ userid: 'wofL_hCgAAJ5l8Bm66pquN28rQ76vQWg', name: ' 季游', matched_keywords: ['JiYou'] }],
-  })
-  const mcpFor = makeMcpFor({ contact: c.client })
-  const real = await lookupChatId('JiYou', { mcpFor, log: silent })
-  ok(real === 'wofL_hCgAAJ5l8Bm66pquN28rQ76vQWg', '明文 JiYou 换成了加密 chat_id')
-  ok(c.calls.length === 1, '只查了一次通讯录')
-  ok(c.calls[0].name === 'contact_users_search', '查的是 contact_users_search')
-  ok(Array.isArray(c.calls[0].args.keywords) && c.calls[0].args.keywords[0] === 'JiYou', 'keywords 传的是那个明文值')
+  ok(inboundAtOf('JiYou') === null, '没记过时返回 null')
+  noteInbound('JiYou', NOW, true)
+  ok(inboundAtOf('JiYou')?.at === NOW, '记下之后读得回来')
+  ok(inboundAtOf('JiYou')?.serverTime === true, '并且记得这是服务端时间')
+  noteInbound('', NOW)
+  ok(inboundAtOf('') === null, '空值不记')
+  noteInbound('JiYou', NOW + 5000, false)
+  ok(inboundAtOf('JiYou')?.at === NOW + 5000, '再记一次会覆盖（取最近一次）')
+  ok(inboundAtOf('JiYou')?.serverTime === false, '覆盖时连「这个时间是本地钟」也一起记住')
+  // 过期项要清掉，否则 seen 会一直涨
+  noteInbound('old-guy', NOW - 11 * 60 * 1000, true)
+  noteInbound('JiYou', NOW, true)
+  ok(inboundAtOf('old-guy') === null, '超过 10 分钟的旧记录会被顺手清掉')
 }
 
+// ────────────────────────────────────────────────────────────
+// 三、anchorChatId：时间锚定的判断面
+// ────────────────────────────────────────────────────────────
 {
+  // 最基本：一个人刚说完话，会话列表里他的那条离我最近
   resetChatIdCache()
-  const c = makeContact({ users: [{ userid: 'u1', name: '甲', matched_keywords: ['JiYou'] }] })
-  const mcpFor = makeMcpFor({ contact: c.client })
-  await lookupChatId('JiYou', { mcpFor, log: silent })
-  await lookupChatId('JiYou', { mcpFor, log: silent })
-  await lookupChatId('JiYou', { mcpFor, log: silent })
-  ok(c.calls.length === 1, '同一个值查过一次就记住，不再打通讯录')
-}
-
-{
-  resetChatIdCache()
-  const c = makeContact({
-    users: [
-      { userid: 'u1', name: '甲', matched_keywords: ['JiYou'] },
-      { userid: 'u2', name: '乙', matched_keywords: ['JiYou'] },
+  const c = makeMsg({
+    sessions: [
+      { id: 'chat-A', name: '阿巴阿巴', at: NOW - 3 * SEC },
+      { id: 'chat-B', name: '另一个人', at: NOW - 10 * 60 * SEC },
     ],
   })
-  const mcpFor = makeMcpFor({ contact: c.client })
-  const real = await lookupChatId('JiYou', { mcpFor, log: silent })
-  ok(real === '', '命中两条就放弃 —— 宁可发不出去也不能发错人')
+  const mcpFor = makeMcpFor({ msg: c.client })
+  const real = await anchorChatId({ plain: 'JiYou', at: NOW, mcpFor, log: silent })
+  ok(real === 'chat-A', '取离收到时间最近的那条会话', `实际 ${real}`)
+  ok(c.calls.length === 1 && c.calls[0].name === 'message_aibot_sessions_list', '调的是 message_aibot_sessions_list')
+  ok(Object.keys(c.calls[0].args || {}).length === 0, '这个接口不吃参数（传空对象）')
 }
 
 {
+  // 别人后说的话不算：会话列表按最后消息倒序，处理期间别人又说了一句，
+  // 最新的那条就换成别人了。判据必须是「不晚于我这条消息」，不是「取最新」。
   resetChatIdCache()
-  const c = makeContact({ users: [{ userid: 'u9', name: '季游', matched_keywords: ['季游'] }] })
-  const mcpFor = makeMcpFor({ contact: c.client })
-  const real = await lookupChatId('JiYou', { mcpFor, log: silent })
-  ok(real === '', '命中的是靠名字匹配上的（matched_keywords 对不上），不采用 —— 名字有前导空格，靠不住')
+  const c = makeMsg({
+    sessions: [
+      { id: 'chat-B', name: '后说话的人', at: NOW + 5 * SEC },   // 晚于我这条消息 → 别人的后续消息
+      { id: 'chat-A', name: '给我发消息的人', at: NOW - 2 * SEC },
+    ],
+  })
+  const mcpFor = makeMcpFor({ msg: c.client })
+  const real = await anchorChatId({ plain: 'JiYou', at: NOW, mcpFor, log: silent })
+  ok(real === 'chat-A', '别人后说的话不算 —— 取的是贴近我这条消息的那条（不是最新那条）', `实际 ${real}`)
 }
 
 {
+  // 未来太多的会话直接排除
   resetChatIdCache()
-  const c = makeContact({ users: [] })
-  const mcpFor = makeMcpFor({ contact: c.client })
-  const real = await lookupChatId('JiYou', { mcpFor, log: silent })
-  ok(real === '', '一条都没命中就返回空串')
+  const c = makeMsg({
+    sessions: [{ id: 'chat-future', name: '未来的', at: NOW + 30 * SEC }],
+  })
+  const mcpFor = makeMcpFor({ msg: c.client })
+  const real = await anchorChatId({ plain: 'JiYou', at: NOW, mcpFor, log: silent })
+  ok(real === '', '比收到时间晚 30 秒的会话不算候选（那是别人的后续消息）')
 }
 
 {
+  // 服务端时间：两侧出自同一个钟，容忍 1 秒就够（挡秒级截断的边角）
+  resetChatIdCache()
+  const c = makeMsg({ sessions: [{ id: 'chat-skew', name: '秒边角', at: NOW + SEC / 2 }] })
+  const mcpFor = makeMcpFor({ msg: c.client })
+  const real = await anchorChatId({ plain: 'JiYou', at: NOW, mcpFor, log: silent })
+  ok(real === 'chat-skew', '服务端时间偏差半秒仍然认（同一套钟，容忍 1 秒）', `实际 ${real}`)
+}
+
+{
+  // 本地时间：本机与服务器有钟差，必须放宽到 5 秒，否则正常也会算不出来
+  resetChatIdCache()
+  noteInbound('JiYou', NOW, false)   // 明确标记「这是本地钟」
+  const c = makeMsg({ sessions: [{ id: 'chat-local', name: '本地钟', at: NOW + 3 * SEC }] })
+  const mcpFor = makeMcpFor({ msg: c.client })
+  const real = await anchorChatId({ plain: 'JiYou', mcpFor, log: silent })
+  ok(real === 'chat-local', '退回本地钟时容忍 5 秒偏差（否则钟差一点就全废）', `实际 ${real}`)
+}
+
+{
+  // 窗口外不算
+  resetChatIdCache()
+  const c = makeMsg({ sessions: [{ id: 'chat-old', name: '很久以前', at: NOW - 5 * 60 * SEC }] })
+  const mcpFor = makeMcpFor({ msg: c.client })
+  const logs = []
+  const real = await anchorChatId({ plain: 'JiYou', at: NOW, mcpFor, log: (l, t) => logs.push(`${l}:${t}`) })
+  ok(real === '', '5 分钟前说过话的会话不算（超出 60 秒窗口）')
+  ok(logs.some((s) => /^warn:/.test(s) && /算不出来/.test(s)), '并且 warn 说明算不出来')
+}
+
+{
+  // 两个都贴着时间 → 分不清，宁可不算
+  resetChatIdCache()
+  const c = makeMsg({
+    sessions: [
+      { id: 'chat-X', name: '甲', at: NOW - 2 * SEC },
+      { id: 'chat-Y', name: '乙', at: NOW - 2 * SEC },
+    ],
+  })
+  const mcpFor = makeMcpFor({ msg: c.client })
+  const logs = []
+  const real = await anchorChatId({ plain: 'JiYou', at: NOW, mcpFor, log: (l, t) => logs.push(`${l}:${t}`) })
+  ok(real === '', '两个会话时间一样近时放弃 —— 宁可发不出去也不能发错人')
+  ok(logs.some((s) => /分不清是在回谁/.test(s)), '并且 warn 说清是分不清，不是没找到')
+}
+
+{
+  // 一个明显更近（差 10 秒）→ 认
+  resetChatIdCache()
+  const c = makeMsg({
+    sessions: [
+      { id: 'chat-near', name: '近的', at: NOW - 2 * SEC },
+      { id: 'chat-far', name: '远的', at: NOW - 12 * SEC },
+    ],
+  })
+  const mcpFor = makeMcpFor({ msg: c.client })
+  const real = await anchorChatId({ plain: 'JiYou', at: NOW, mcpFor, log: silent })
+  ok(real === 'chat-near', '两个候选里一个明显更近（差 10 秒）就采用它')
+}
+
+{
+  // 群聊不算（chat_type 只认 single）
+  resetChatIdCache()
+  const c = makeMsg({
+    sessions: [{ id: 'room-1', name: '某个群', at: NOW - 1 * SEC, type: 'group' }],
+  })
+  const mcpFor = makeMcpFor({ msg: c.client })
+  const real = await anchorChatId({ plain: 'JiYou', at: NOW, mcpFor, log: silent })
+  ok(real === '', '群聊不参与锚定（单聊才需要这个）')
+}
+
+{
+  // 没有 msg 服务
   resetChatIdCache()
   const logs = []
-  const mcpFor = makeMcpFor({ contact: null })
-  const real = await lookupChatId('JiYou', { mcpFor, log: (l, t) => logs.push(`${l}:${t}`) })
-  ok(real === '', '没配 contact 就返回空串，不崩')
-  ok(logs.some((s) => /contact/.test(s)), '并且告诉用户没配 contact —— 这是他能动手解决的')
+  const mcpFor = makeMcpFor({ msg: null })
+  const real = await anchorChatId({ plain: 'JiYou', at: NOW, mcpFor, log: (l, t) => logs.push(`${l}:${t}`) })
+  ok(real === '', '没配 msg 服务就返回空串，不崩')
+  ok(logs.some((s) => /msg/.test(s)), '并且告诉用户是 msg 服务没配 —— 这是他能动手解决的')
 }
 
 {
+  // 接口报错
   resetChatIdCache()
-  const c = makeContact({ throwIt: err('850002 no authorization') })
-  const mcpFor = makeMcpFor({ contact: c.client })
-  const real = await lookupChatId('JiYou', { mcpFor, log: silent })
-  ok(real === '', '通讯录接口报错就返回空串，不往上抛（换算失败不该盖住原始错误）')
+  const mcpFor = makeMcpFor({ msg: makeMsg({ throwIt: err('850002 no authorization') }).client })
+  const real = await anchorChatId({ plain: 'JiYou', at: NOW, mcpFor, log: silent })
+  ok(real === '', '列会话失败就返回空串，不往上抛（算不出来不该盖住原始错误）')
 }
 
 {
-  // 回调本来就是加密串的企业：查通讯录命中自己，视为「已经对了」
+  // 不传 at 时用 noteInbound 记的
   resetChatIdCache()
-  const c = makeContact({
-    users: [{ userid: 'wofL_hCgAAJ5l8Bm66pquN28rQ76vQWg', name: '季游', matched_keywords: [] }],
-  })
-  const mcpFor = makeMcpFor({ contact: c.client })
-  const real = await lookupChatId('wofL_hCgAAJ5l8Bm66pquN28rQ76vQWg', { mcpFor, log: silent })
-  ok(real === 'wofL_hCgAAJ5l8Bm66pquN28rQ76vQWg', 'value 本身就等于 userid 时认下（matched_keywords 空也行）')
+  noteInbound('JiYou', NOW)
+  const c = makeMsg({ sessions: [{ id: 'chat-noted', name: '刚说过话', at: NOW - 2 * SEC }] })
+  const mcpFor = makeMcpFor({ msg: c.client })
+  const real = await anchorChatId({ plain: 'JiYou', mcpFor, log: silent })
+  ok(real === 'chat-noted', '不传 at 时用 noteInbound 记下的时间')
 }
 
 // ────────────────────────────────────────────────────────────
-// 三、withChatId：正常路径零额外请求
+// 四、lookupChatId：缓存 + 复用
 // ────────────────────────────────────────────────────────────
 {
   resetChatIdCache()
-  const mcpFor = makeMcpFor({ contact: makeContact().client })
+  const c = makeMsg({ sessions: [{ id: 'chat-A', name: '甲', at: NOW - 2 * SEC }] })
+  const mcpFor = makeMcpFor({ msg: c.client })
+  const first = await lookupChatId('JiYou', { mcpFor, at: NOW, log: silent })
+  ok(first === 'chat-A', '算出来了')
+  await lookupChatId('JiYou', { mcpFor, at: NOW, log: silent })
+  await lookupChatId('JiYou', { mcpFor, at: NOW, log: silent })
+  ok(c.calls.length === 1, '同一个值算过一次就记住，不再打会话列表')
+}
+
+{
+  resetChatIdCache()
+  const c = makeMsg({ sessions: [{ id: 'JiYou', name: '本来就是它', at: NOW - 2 * SEC }] })
+  const mcpFor = makeMcpFor({ msg: c.client })
+  const real = await lookupChatId('JiYou', { mcpFor, at: NOW, log: silent })
+  ok(real === 'JiYou', '算出来等于自己时照原样返回（这个企业本来就没问题）')
+  await lookupChatId('JiYou', { mcpFor, at: NOW, log: silent })
+  ok(c.calls.length === 2, '等于自己的结果不缓存 —— 免得记住一个「不需要换算」的假结论')
+}
+
+// ────────────────────────────────────────────────────────────
+// 五、withChatId：正常路径零额外请求 + 撞 40073 才算
+// ────────────────────────────────────────────────────────────
+{
+  resetChatIdCache()
+  const mcpFor = makeMcpFor({ msg: makeMsg().client })
   const tried = []
   const out = await withChatId(
     async (id) => { tried.push(id); return { ok: true, id } },
@@ -172,15 +310,13 @@ function makeMcpFor({ contact = null } = {}) {
   )
   ok(out.ok === true && out.id === 'ordinary-chat', '不发错就照原样发出去')
   ok(tried.length === 1, '只调用了一次')
-  ok(!mcpFor.asked.includes('contact'), '顺风顺水时根本不去碰通讯录 —— 这是「不影响现有企业」的关键')
+  ok(!mcpFor.asked.includes('msg'), '顺风顺水时根本不去碰会话列表 —— 这是「不影响现有企业」的关键')
 }
 
 {
   resetChatIdCache()
-  const c = makeContact({
-    users: [{ userid: 'real-chat', name: '季游', matched_keywords: ['JiYou'] }],
-  })
-  const mcpFor = makeMcpFor({ contact: c.client })
+  const c = makeMsg({ sessions: [{ id: 'real-chat', name: '阿巴阿巴', at: NOW - 2 * SEC }] })
+  const mcpFor = makeMcpFor({ msg: c.client })
   const tried = []
   const out = await withChatId(
     async (id) => {
@@ -191,13 +327,13 @@ function makeMcpFor({ contact = null } = {}) {
     { chatId: 'JiYou', mcpFor, log: silent },
   )
   ok(out.ok === true, '撞上 40073 后换了 ID 重试成功')
-  ok(tried.join(' → ') === 'JiYou → real-chat', `重试用的是换算出来的值（实际 ${tried.join(' → ')}）`)
-  ok(c.calls.length === 1, '换算只查一次')
+  ok(tried.join(' → ') === 'JiYou → real-chat', `重试用的是算出来的值（实际 ${tried.join(' → ')}）`)
+  ok(c.calls.length === 1, '只算一次')
 }
 
 {
   resetChatIdCache()
-  const mcpFor = makeMcpFor({ contact: makeContact({ users: [] }).client })
+  const mcpFor = makeMcpFor({ msg: makeMsg({ sessions: [] }).client })
   const tried = []
   let caught = null
   try {
@@ -206,31 +342,31 @@ function makeMcpFor({ contact = null } = {}) {
       { chatId: 'JiYou', mcpFor, log: silent },
     )
   } catch (e) { caught = e }
-  ok(caught !== null, '换不到就把错误抛上去（不能吞掉说「发好了」）')
+  ok(caught !== null, '算不出来就把错误抛上去（不能吞掉说「发好了」）')
   ok(isInvalidChatId(caught), '抛上去的仍是原来那个 40073，调用方能识别')
-  ok(tried.length === 1, '没换算出来就不拿原值再撞一次')
+  ok(tried.length === 1, '没算出来就不拿原值再撞一次')
 }
 
 {
   resetChatIdCache()
-  const mcpFor = makeMcpFor({ contact: makeContact({ users: [] }).client })
+  const mcpFor = makeMcpFor({ msg: makeMsg({ sessions: [] }).client })
   let caught = null
   try {
     await withChatId(async () => { throw err('网络超时', 'network') }, { chatId: 'x', mcpFor, log: silent })
   } catch (e) { caught = e }
-  ok(caught?.message === '网络超时', '不是 chat_id 的错就原样往上抛，不折腾通讯录')
-  ok(!mcpFor.asked.includes('contact'), '也不会白查一次通讯录')
+  ok(caught?.message === '网络超时', '不是 chat_id 的错就原样往上抛，不折腾会话列表')
+  ok(!mcpFor.asked.includes('msg'), '也不会白查一次会话列表')
 }
 
 // ────────────────────────────────────────────────────────────
-// 三b、trace 回执：调用方要能在成功日志里写出「实际发给了谁」
+// 六、trace 回执：调用方要能在成功日志里写出「实际发给了谁」
 //    没有它，日志只能写回调里的原值，而原值可能根本不是真实会话 id ——
 //    2026-11-28 珊瑚那台就是因为日志里看不出「换算后到底发给了谁」，
 //    被别人的错报告带偏去怀疑 media_id 跨服务失效。
 // ────────────────────────────────────────────────────────────
 {
   resetChatIdCache()
-  const mcpFor = makeMcpFor({ contact: makeContact().client })
+  const mcpFor = makeMcpFor({ msg: makeMsg().client })
   const trace = { chatId: '', swapped: false }
   await withChatId(async (id) => ({ ok: true, id }), {
     chatId: 'ordinary-chat', mcpFor, log: silent, trace,
@@ -241,21 +377,20 @@ function makeMcpFor({ contact = null } = {}) {
 
 {
   resetChatIdCache()
-  const c = makeContact({ users: [{ userid: 'real-chat', name: '季游', matched_keywords: ['JiYou'] }] })
-  const mcpFor = makeMcpFor({ contact: c.client })
+  const c = makeMsg({ sessions: [{ id: 'real-chat', name: '阿巴阿巴', at: NOW - 2 * SEC }] })
+  const mcpFor = makeMcpFor({ msg: c.client })
   const trace = { chatId: '', swapped: false }
   await withChatId(
     async (id) => { if (id === 'JiYou') throw E40073(); return { ok: true, id } },
     { chatId: 'JiYou', mcpFor, log: silent, trace },
   )
-  ok(trace.chatId === 'real-chat', '换算后回执给的是真实会话 id')
-  ok(trace.swapped === true, '换算后回执标明动过')
+  ok(trace.chatId === 'real-chat', '算出来后回执给的是真实会话 id')
+  ok(trace.swapped === true, '算出来后回执标明动过')
 }
 
 {
   resetChatIdCache()
-  // 不传 trace 不能炸 —— 另外四个调用点没传
-  const mcpFor = makeMcpFor({ contact: makeContact().client })
+  const mcpFor = makeMcpFor({ msg: makeMsg().client })
   const out = await withChatId(async (id) => ({ ok: true, id }), {
     chatId: 'ordinary-chat', mcpFor, log: silent,
   })
@@ -263,7 +398,7 @@ function makeMcpFor({ contact = null } = {}) {
 }
 
 // ────────────────────────────────────────────────────────────
-// 四、别的模块不再各写一份：确认它们都用的是这一处
+// 七、别的模块不再各写一份：确认它们都用的是这一处
 // ────────────────────────────────────────────────────────────
 {
   const { readFileSync } = await import('node:fs')
@@ -273,10 +408,16 @@ function makeMcpFor({ contact = null } = {}) {
     const text = readFileSync(join(root, f), 'utf8')
     ok(/from '.*chatid\.js'/.test(text), `${f} 用的是统一的 chatid.js，没有各写一份`)
   }
+  // 关键：不许再有人回去查通讯录。那条路会把消息发给错的人。
+  for (const f of ['src/wecom/chatid.js', 'src/wecom/diagnose.js', 'src/wecom/outbound.js', 'src/chat/placeholder.js']) {
+    const text = readFileSync(join(root, f), 'utf8')
+    const code = text.split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n')
+    ok(!/contact_users_search/.test(code), `${f} 的代码里不再调 contact_users_search（按名字模糊搜会发错人）`)
+  }
 }
 
 // ────────────────────────────────────────────────────────────
-// 五、排查脚本不许有自己的一套判定
+// 八、排查脚本不许有自己的一套判定
 //
 // 这里踩过一次：dev/diagnose-chatid.mjs 原来自己写了一套结论，插件那边修好后
 // 它没跟上，于是同一个问题两处给出互相矛盾的答案 —— 而且它推荐的那条退路
@@ -293,7 +434,6 @@ function makeMcpFor({ contact = null } = {}) {
   ok(/from '\.\.\/src\/wecom\/diagnose\.js'/.test(text) || /import\('\.\.\/src\/wecom\/diagnose\.js'\)/.test(text),
     '离线排查脚本调的是 src/wecom/diagnose.js')
   ok(!/classify\s*\(/.test(text), '离线脚本里没有自己的 classify（判定不许重写）')
-  // 只查「会不会被输出给用户」：注释里提这条历史是应该的，输出里再出现就是误导
   ok(!/line\([^)]*改走被动回复/.test(text), '输出文案里不再推荐「改走被动回复发图」那条已被证伪的路')
   ok(!/line\([^)]*直接传 userid 一般能过/.test(text), '输出文案里不再给出「直接传 userid 一般能过」这种没验证的结论')
   ok(/只读|不发送/.test(text), '脚本自己写明是只读的')
