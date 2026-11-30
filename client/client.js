@@ -385,6 +385,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
         { id: 'users', label: '用户' },
         { id: 'self', label: '自我' },
         { id: 'features', label: '功能' },
+        { id: 'deps', label: '依赖' },
         { id: 'logs', label: '日志' },
       ]
       // 一个版块里装了几个旧页，脏标记就得把这几个旧页管的键都算上，
@@ -407,7 +408,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
 
       const P = { st, cfg, draft, setD, services, toast, reload, save, quickToggle, setWizard }
       const body = {
-        connect: ConnectTab, users: UsersTab, self: SelfTab, features: Features, logs: Logs,
+        connect: ConnectTab, users: UsersTab, self: SelfTab, features: Features, deps: DepsTab, logs: Logs,
       }[tab] || ConnectTab
 
       return h('div', { className: 'wb-root' },
@@ -1464,13 +1465,250 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
     // ---------------- 视频浏览（登录 + yt-dlp + ASR 合成一个项） ----------------
     // 这三件都是「看视频」这条链路上的前置条件，原先散成两块 Card，还漏了 yt-dlp
     // 这一环（它是「链接能不能看」，登录是「看清不清楚」，ASR 是「听不听得到台词」）。
+    /**
+     * 「依赖」页：ffmpeg / yt-dlp / 语音服务。
+     *
+     * 为什么单独一页而不是塞在「功能」里：这三样是**外部程序**，跟插件自己的开关不同 ——
+     * 它们会装不上、会缺、会需要下载几十兆的东西，用户出事时第一反应是来这一页看。
+     * 混在功能区里，用户翻半天找不到「到底装没装」。
+     *
+     * 每一项都是三个按钮：
+     *   · 重新检测 —— 只重算状态，不改任何东西
+     *   · 手动连接 —— 弹系统的文件夹选择，告诉插件「我把它放在这儿了」
+     *   · 下载 —— 由宿主去网上下（浏览器下不了几十兆到 ~/.dsh/tools）
+     *
+     * 检测到 ≠ 立刻生效：ffmpeg 的路径是启动时告诉上游的，装完要重启 DSH
+     * （dsh-video-storyboard 模块加载时就把默认值定死了）。这句话必须写在界面上，
+     * 否则用户下完发现「还是不行」，会以为按钮是假的。
+     */
+    // 依赖这一块要出现在两个地方：「依赖」页，和引导向导里的一步。
+    // 所以逻辑和渲染都收在这一个组件里，两边只决定外面包什么壳 ——
+    // 各写一份的话，向导那步迟早会跟真正那页长得不一样（然后用户按向导配完，
+    // 到依赖页发现状态对不上）。
+    //
+    // bare=true：向导里用，不套「外部程序」标题卡，也不显示下载源表（那是给排查用的）
+    function DepsSection({ toast, bare }) {
+      const [info, setInfo] = useState(null)
+      const [busy, setBusy] = useState('')      // 正在做事的依赖 id
+      const [job, setJob] = useState(null)
+      const [manual, setManual] = useState({})  // 选择器不可用时的退路：手填目录
+      const [hints, setHints] = useState(null)   // ASR 的安装说明（点了才取，不白占请求）
+      const [tick, setTick] = useState(0)
+
+      const load = useCallback(async () => {
+        const r = await get('/deps')
+        if (r?.ok) { setInfo(r.deps); setJob(r.deps?.job || null) }
+        return r
+      }, [])
+      useEffect(() => { void load() }, [load])
+
+      // 有下载在跑就 1 秒问一次进度；没有就停 —— 不轮询等于白占内存
+      useEffect(() => {
+        if (!job || job.done) return undefined
+        const t = setInterval(async () => {
+          const r = await get('/deps/download/status')
+          const j = r?.job || null
+          setJob(j)
+          if (j?.done) {
+            setBusy('')
+            await load()
+            toast(j.ok ? '下好了' : ('没下成：' + (j.error || '')), j.ok ? 'ok' : 'err')
+          }
+        }, 1000)
+        return () => clearInterval(t)
+      }, [job, load, toast])
+
+      const recheck = async (dep) => {
+        setBusy(dep)
+        const r = await post('/deps/recheck', {})
+        setBusy('')
+        if (r?.ok) { setInfo(r.deps); setJob(r.deps?.job || null); toast('重新检测完了', 'ok') }
+        else toast(r?.message || '检测失败', 'err')
+      }
+
+      const pick = async (dep) => {
+        setBusy(dep)
+        const r = await post('/deps/pick', { dep })
+        setBusy('')
+        if (r?.ok) { setInfo(r.deps); toast('已经记住这个位置', 'ok') }
+        else if (r?.canceled) return
+        else { setManual((m) => ({ ...m, [dep]: m[dep] ?? true })); toast(r?.message || '选择器打不开，请直接填路径', 'err') }
+      }
+
+      const saveDir = async (dep, dir) => {
+        const r = await post('/deps/dir', { dep, dir })
+        if (r?.ok) { setInfo(r.deps); setManual((m) => ({ ...m, [dep]: false })); toast(dir ? '已经记住这个位置' : '已清掉手动指定的位置', 'ok') }
+        else toast(r?.message || '保存失败', 'err')
+      }
+
+      const download = async (dep) => {
+        setBusy(dep)
+        const r = await post('/deps/download', { dep })
+        if (r?.ok) { setJob(r.job); toast('开始下载了，别关这个页面', 'ok') }
+        else { setBusy(''); toast(r?.message || '开始不了', 'err') }
+      }
+
+      // ASR 不是文件，没有「下载」也没有「手动连接」；
+      // 它要的是「起不起来」。所以给它一个专门的按钮，点了直接试连。
+      const startAsr = async () => {
+        setBusy('asr')
+        const r = await post('/asr/start', { waitMs: 60000 })
+        setBusy('')
+        await load()
+        toast(r?.ok ? '语音服务起来了' : (r?.message || '没起来'), r?.ok ? 'ok' : 'err')
+      }
+      // 「怎么装」：把三种办法摊开。装不了的东西光说「没装」等于没说。
+      const showAsrHint = async () => {
+        const r = await get('/asr/hint')
+        if (!r?.ok) return toast(r?.message || '取不到安装说明', 'err')
+        setHints(r.options || [])
+      }
+
+      const rowOf = (d) => {
+        if (!d) return null
+        const okColor = d.ok ? '#16a34a' : '#dc2626'
+        const status = d.id === 'asr'
+          ? (d.ok ? '能用' : (d.state === 'down' ? '连不上（配了但没启动）' : '还没配'))
+          : d.ok
+            ? (d.code === 'EACCES' || d.code === 'EPERM' ? '找得到但读不到' : '已安装')
+            : '没装'
+        return h('div', { key: d.id, style: { borderTop: '1px solid var(--wb-line, #eee)', paddingTop: 12, marginBottom: 16 } },
+          h('div', { className: 'wb-between', style: { marginBottom: 6, gap: 8, flexWrap: 'wrap' } },
+            h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 8 } },
+              h('h4', { style: { margin: 0, fontSize: 13, fontWeight: 650 } }, d.name),
+              h('span', { className: 'wb-small', style: { color: okColor } }, status)),
+            h('div', { style: { display: 'flex', gap: 6 } },
+              h(Btn, { sm: true, kind: 'ghost', disabled: busy === d.id, onClick: () => void recheck(d.id) }, '重新检测'),
+              d.id === 'asr'
+                ? h(Btn, { sm: true, kind: 'ghost', disabled: busy === 'asr', onClick: () => void showAsrHint() }, '怎么装')
+                : null,
+              d.id === 'asr'
+                ? h(Btn, { sm: true, kind: 'primary', disabled: busy === 'asr' || d.ok, onClick: () => void startAsr() }, d.state === 'down' ? '试着启动' : '去启动')
+                : null,
+              d.canDownload ? h(Btn, { sm: true, kind: 'ghost', disabled: busy === d.id, onClick: () => void pick(d.id) }, '手动连接') : null,
+              d.canDownload ? h(Btn, {
+                sm: true, kind: 'primary',
+                disabled: busy === d.id || (job && !job.done),
+                onClick: () => void download(d.id),
+              }, d.ok ? '重新下载' : '下载') : null)),
+
+          h('div', { className: 'wb-dim wb-small' },
+            d.id === 'asr'
+              ? (d.ok ? '当前用的：' + (d.path || '') : (d.message || d.hint || ''))
+              : d.ok
+                ? (d.path ? '当前用的：' + d.path : '已由环境变量指定。')
+                : d.hint),
+
+          // 有但读不到：这不是「没装」，说清楚，否则用户会反复重装
+          !d.ok && (d.code === 'EACCES' || d.code === 'EPERM')
+            ? h('div', { className: 'wb-dim wb-small', style: { marginTop: 4, color: '#b45309' } },
+              '文件在 ' + (d.path || '') + '，但插件读不到它（权限或沙箱挡住了）。这不是没装。')
+            : null,
+
+          // ffprobe 是 ffmpeg 的搭档：缺了能抽帧但不能探测时长
+          d.id === 'ffmpeg' && d.ok && !d.probe
+            ? h('div', { className: 'wb-dim wb-small', style: { marginTop: 4, color: '#b45309' } },
+              '没找到 ffprobe（和 ffmpeg 放同一目录即可），抽帧可能仍失败。')
+            : null,
+
+          // 「重启才生效」：下载/手动指定后文件在了，但上游还拿着旧路径
+          d.needRestart
+            ? h('div', { className: 'wb-dim wb-small', style: { marginTop: 4, color: '#b45309' } },
+              '已经装好了，但要重启一次 DSH 才会真正用上（插件在启动时就把路径交给上游了）。')
+            : null,
+
+          // ASR 的安装说明：三种办法摊开，用户自己对号入座
+          d.id === 'asr' && hints
+            ? h('div', { style: { marginTop: 8, padding: '8px 10px', background: 'var(--wb-fill, #f7f8fa)', borderRadius: 8 } },
+              hints.map((o) => h('div', { key: o.id, style: { marginBottom: 6 } },
+                h('div', { style: { fontSize: 12, fontWeight: 600 } }, o.name),
+                h('div', { className: 'wb-dim wb-small' }, o.detail))),
+              h(Btn, { sm: true, kind: 'ghost', onClick: () => setHints(null) }, '收起'))
+            : null,
+
+          manual[d.id] && d.canDownload
+            ? h('div', { style: { marginTop: 8 } },
+              h('input', {
+                className: 'wb-input', placeholder: '直接填目录，例如 D:\\tools',
+                id: 'wb-deps-dir-' + d.id,
+                onKeyDown: (e) => { if (e.key === 'Enter') void saveDir(d.id, e.currentTarget.value) },
+              }),
+              h('div', { style: { marginTop: 6, display: 'flex', gap: 6 } },
+                h(Btn, { sm: true, kind: 'primary', onClick: () => {
+                  const el = document.getElementById('wb-deps-dir-' + d.id)
+                  void saveDir(d.id, el ? el.value : '')
+                } }, '记住这个目录'),
+                h(Btn, { sm: true, kind: 'ghost', onClick: () => setManual((m) => ({ ...m, [d.id]: false })) }, '取消')),
+              h('div', { className: 'wb-dim wb-small', style: { marginTop: 4 } }, '填的是**文件夹**，不是文件名 —— 里面要有 ' + (d.id === 'ffmpeg' ? 'ffmpeg.exe' : 'yt-dlp.exe') + '。'))
+            : null)
+      }
+
+      const deps = info || {}
+      const anyMissing = ['ffmpeg', 'ytdlp'].some((k) => deps[k] && !deps[k].ok)
+
+      // 下载进度：只在下的时候出现
+      const downloadCard = () => h(Card, { title: (job.dep === 'ffmpeg' ? 'ffmpeg' : 'yt-dlp') + ' 下载中' },
+            h('div', { className: 'wb-dim wb-small', style: { marginBottom: 6 } }, job.message || ''),
+            h('div', { style: { height: 6, background: 'var(--wb-line, #eee)', borderRadius: 3, overflow: 'hidden' } },
+              h('div', { style: { height: '100%', width: Math.max(2, job.percent || 0) + '%', background: job.done ? (job.ok ? '#16a34a' : '#dc2626') : 'var(--wb-accent, #2563eb)', transition: 'width .3s' } })),
+            h('div', { className: 'wb-dim wb-small', style: { marginTop: 6 } },
+              (job.done ? (job.ok ? '完成' : '失败：' + (job.error || '')) : (job.percent || 0) + '%')
+              + (job.total ? ' · ' + Math.round((job.got || 0) / 1048576) + ' / ' + Math.round(job.total / 1048576) + ' MB' : '')
+              + (job.source ? ' · 来自 ' + job.source : '')),
+            job.done && !job.ok
+              ? h('div', { style: { marginTop: 6 } },
+                h('div', { className: 'wb-dim wb-small', style: { marginBottom: 6 } }, '可以点上面的「下载」再试一次；一直不行就在 GitHub 上提个 issue，把这句话带上：' + (job.error || '')),
+                h(Btn, { sm: true, kind: 'ghost', onClick: () => void (async () => { await post('/deps/download/clear', {}); setJob(null); toast('清掉了', 'ok') })() }, '知道了'))
+              : null)
+
+      // 三行状态 + 下载进度，两处共用。向导里只要这三行，不要外层标题卡。
+      const rows = [rowOf(deps.ffmpeg), rowOf(deps.ytdlp), rowOf(deps.asr), job ? downloadCard() : null]
+
+      if (bare) {
+        return h('div', null,
+          h('div', { className: 'wb-muted wb-small', style: { marginBottom: 10 } },
+            '装到 ' + (deps.destDir || '~/.dsh/tools') + ' 就行，插件自己会找。缺哪个都不影响聊天，只影响对应的那项能力。'),
+          ...rows)
+      }
+
+      return h('div', { className: 'wb-page' },
+        h(Card, {
+          title: '外部程序',
+          hint: '这三样不是插件的一部分，是插件要用的外部程序。装好了机器人才能看视频、下 B 站链接、听清台词。',
+        },
+          h('div', { className: 'wb-muted wb-small', style: { marginBottom: 10 } },
+            '装在：' + (deps.destDir || '~/.dsh/tools') + '。放到这个目录里，插件会自动找到，不用改任何配置。'),
+          anyMissing
+            ? h('div', { className: 'wb-dim wb-small', style: { marginBottom: 10 } },
+              '缺东西不影响发消息、聊天这些基本功能，只影响对应的那项能力。')
+            : null),
+
+        rowOf(deps.ffmpeg),
+        rowOf(deps.ytdlp),
+        rowOf(deps.asr),
+        job ? downloadCard() : null,
+
+        // 源表：给高级用户看的，平时不用管
+        info?.sources
+          ? h(Card, { title: '下载源', hint: '下载前会先测速，哪个快用哪个。这里只是「有哪些地方能下」。' },
+            ['ffmpeg', 'ytdlp'].map((k) => h('div', { key: k, className: 'wb-dim wb-small', style: { marginBottom: 4 } },
+              (k === 'ffmpeg' ? 'ffmpeg：' : 'yt-dlp：')
+              + (info.sources[k] || []).map((s) => s.label + (s.host ? '（' + s.host + '）' : '')).join('、'),
+              (info.sources[k] || []).some((s) => s.custom) ? ' · 你自己配的' : '')))
+          : null)
+    }
+
+    /** 「依赖」页 = 上面那块的完整版（带标题卡和下载源表） */
+    function DepsTab({ toast }) {
+      return h(DepsSection, { toast, bare: false })
+    }
+
     function VideoBrowse({ toast, st }) {
       const y = st?.video?.ytdlp
       const yOk = !!y?.ok
-      const yColor = yOk ? '#16a34a' : '#b45309'
       // ffmpeg 和 yt-dlp 是两件事：yt-dlp 决定「链接能不能下」，ffmpeg 决定「下下来能不能拆成画面」。
-      // 缺 ffmpeg 时工具照样注册成功、面板也显示「已接上」，用户发个视频过来却什么都没发生 ——
-      // 以前这里一个字都不显示，用户只能猜。现在缺什么、该放哪，直接写脸上。
+      // 这三样（ffmpeg / yt-dlp / 语音服务）的安装状态和下载已经搬去「依赖」页了 ——
+      // 这里是「功能」页，只管「开了这个功能会怎么样」。所以这里不再重复贴路径和安装说明。
       const f = st?.video?.ffmpegInfo
       const fOk = f ? !!f.ok : null // null = 还在检查
       const fColor = fOk === null ? '#94a3b8' : fOk ? '#16a34a' : '#dc2626'
@@ -1481,48 +1719,20 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
         // ① 视频站登录
         h(VideoLogin, { toast, bare: true }),
 
-        // ② ffmpeg（本地文件/视频消息能不能解析，全靠它）
+        // ② 能力状态（一行，不重复安装说明）
         h('div', { style: { borderTop: '1px solid var(--wb-line, #eee)', paddingTop: 12, marginBottom: 16 } },
           h('div', { className: 'wb-between', style: { marginBottom: 6 } },
-            h('h4', { style: { margin: 0, fontSize: 13, fontWeight: 650 } }, 'ffmpeg（发视频过来要用，必装）'),
+            h('h4', { style: { margin: 0, fontSize: 13, fontWeight: 650 } }, '现在的状态'),
             h('span', { className: 'wb-small', style: { color: fColor } },
-              fOk === null ? '检查中…' : fOk ? '已接入' : (f?.code === 'EACCES' || f?.code === 'EPERM' ? '找得到但读不到' : '没找到'))),
+              fOk === null ? '检查中…' : fOk ? '视频能解析' : '视频会解析失败')),
           h('div', { className: 'wb-dim wb-small' },
             fOk === null
-              ? '正在检查本机有没有 ffmpeg…'
+              ? '正在检查…'
               : fOk
-                ? (f?.path ? '当前用的：' + f.path : '已由环境变量指定。')
-                : h('span', null,
-                  '没有 ffmpeg 的话，别人发视频/文件过来会解析失败（不是插件坏了，是缺这个工具）。'
-                  + (f?.hint || '下载 ffmpeg.exe 放到 ~/.dsh/tools 目录下，插件会自动接上。'))),
-          fOk === false && (f?.code === 'EACCES' || f?.code === 'EPERM')
-            ? h('div', { className: 'wb-dim wb-small', style: { marginTop: 4 } },
-              '文件在 ' + (f?.path || '') + '，但插件读不到它（权限或沙箱挡住了）。这不是没装。')
-            : null,
-          fOk && f?.probe
-            ? h('div', { className: 'wb-dim wb-small', style: { marginTop: 4 } }, 'ffprobe：' + f.probe)
-            : null,
-          fOk && !f?.probe
-            ? h('div', { className: 'wb-dim wb-small', style: { marginTop: 4, color: '#b45309' } },
-              '没找到 ffprobe（和 ffmpeg 放同一目录即可），抽帧可能仍失败。')
-            : null),
+                ? '抽帧工具在，发视频过来能看。B 站链接：' + (yOk ? '能下。' : '下不了（缺下载工具）。')
+                : '抽帧工具没装好，别人发视频过来会解析失败。这是缺外部工具，不是插件坏了。')),
 
-        // ③ yt-dlp 安装提示（夹在登录和 ASR 中间）
-        h('div', { style: { borderTop: '1px solid var(--wb-line, #eee)', paddingTop: 12, marginBottom: 16 } },
-          h('div', { className: 'wb-between', style: { marginBottom: 6 } },
-            h('h4', { style: { margin: 0, fontSize: 13, fontWeight: 650 } }, 'yt-dlp（B 站等站点要用，抖音不需要）'),
-            h('span', { className: 'wb-small', style: { color: yColor } },
-              yOk ? '已接入' : (st?.video ? '没找到' : '检查中…'))),
-          h('div', { className: 'wb-dim wb-small' },
-            yOk
-              ? (y.path ? '当前用的：' + y.path : '已由环境变量指定。')
-              : h('span', null,
-                '没装的话 B 站这类链接看不了；抖音不受影响（它走插件自己的浏览器，不需要 yt-dlp）。'
-                + '要装就下载 yt-dlp.exe 放到 ~/.dsh/tools 目录下，'
-                + '或给它设一个 DSH_YTDLP_PATH 指向可执行文件；装好后插件会自动接上。')),
-          y?.reason ? h('div', { className: 'wb-dim wb-small', style: { marginTop: 4 } }, y.reason) : null),
-
-        // ④ 语音转文字
+        // ③ 语音转文字
         h('div', { style: { borderTop: '1px solid var(--wb-line, #eee)', paddingTop: 12 } },
           h(Asr, { toast, bare: true })))
     }
@@ -1837,7 +2047,9 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
       const [mode, setMode] = useState(cfg.accessMode || 'whitelist')
       const [busy, setBusy] = useState(false)
 
-      const steps = ['填凭据', '认管理员', '选准入', '完成']
+      // 依赖必须单独占一步：装完第一次收到视频就解析不了，是这条链路上最容易踩的坑，
+      // 而它跟「连没连上」毫无关系 —— 塞在「完成」那一步里说一句，用户根本不会看。
+      const steps = ['填凭据', '认管理员', '选准入', '装依赖', '完成']
       const finish = async () => {
         setBusy(true)
         // 只提交「走完向导」这两个标记。以前的 {...cfg} 会拿打开向导那一刻的
@@ -1895,6 +2107,16 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
             h('div', { className: 'wb-row', style: { marginTop: 16 } },
               h(Btn, { kind: 'primary', onClick: () => void saveMode() }, '就这个'))) : null,
           step === 3 ? h('div', null,
+            // 这一步的唯一目的：让人知道「还要去装东西」。不拦着用户往下走 ——
+            // 缺东西只影响看视频/下链接，聊天本身照常，硬拦会把人卡在装依赖上再也进不来。
+            h('p', { className: 'wb-hint' }, '还差三样外部程序。它们不是插件的一部分，是插件要用的东西：视频要 ffmpeg 才能拆成画面，B 站链接要 yt-dlp 才能下，听清台词要语音服务。'),
+            h('p', { className: 'wb-hint', style: { marginTop: 8 } }, '下面点「下载」就行，装哪儿插件自己会找。现在不装也能用，只是那几项能力用不了；以后在「依赖」页随时能回来配。'),
+            h('div', { style: { height: 12 } }),
+            h(DepsSection, { toast, bare: true }),
+            h('div', { className: 'wb-row', style: { marginTop: 16 } },
+              h(Btn, { kind: 'primary', onClick: () => setStep(4) }, '下一步'),
+              h(Btn, { kind: 'ghost', onClick: () => setStep(4) }, '先跳过，以后再说'))) : null,
+          step === 4 ? h('div', null,
             h('p', { className: 'wb-hint' }, 'MCP 是可选增强，共 8 个服务：消息、邮件、文档、待办、日程、会议、微盘、通讯录。配了「消息」能读群历史、发文件；想让机器人「先回一张图」，需要有「邮件」「文档」「微盘」里任意一个（图片得先传上去换成 media_id）。'),
             h('p', { className: 'wb-hint', style: { marginTop: 8 } }, '去哪配：面板「用户」页 → 管理员列表 → 找到主人 → 点「配置 MCP」→ 选服务标签 → 贴对应的 https://qyapi.weixin.qq.com/mcp/v2/bot/<服务>?apikey=<KEY> → 点「存」，再点「测一下」。只有主人配的才生效。'),
             h('div', { className: 'wb-row', style: { marginTop: 16 } },

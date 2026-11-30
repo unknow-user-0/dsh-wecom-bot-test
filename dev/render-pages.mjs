@@ -125,13 +125,30 @@ const ROUTES = {
     { id: 'siliconflow', name: '云端 SiliconFlow', detail: '要 API Key，语音会发给第三方。' },
     { id: 'host', name: '宿主自带', detail: '装了语音服务的话插件直接用。' },
   ] },
+  // 依赖页：故意给「ffmpeg 没装、yt-dlp 装了但换了位置」—— 一个走安装引导，
+  // 一个走「要重启才生效」的分支，两条文案都得被渲染到。
+  '/deps': { ok: true, deps: {
+    ffmpeg: { id: 'ffmpeg', name: 'ffmpeg', ok: false, path: '', code: 'ENOENT', checked: 6, probe: '', needRestart: false, canDownload: true, hint: '视频抽帧需要它。' },
+    ytdlp: { id: 'ytdlp', name: 'yt-dlp', ok: true, path: 'D:\\tools\\yt-dlp.exe', code: 'OK', checked: 4, needRestart: true, canDownload: true, hint: '下 B 站这类链接要用它。' },
+    asr: { id: 'asr', name: '语音转文字（ASR）', ok: false, state: 'missing', code: 'ENOENT', path: '', model: '', message: '还没配', managed: false, hostService: false, canDownload: false, hint: '看视频听台词要用它。' },
+    sources: { ffmpeg: [{ id: 'btbn-gh', label: 'BtbN（走 gh-proxy 加速）', host: 'gh-proxy.com', custom: false }], ytdlp: [{ id: 'gh-proxy', label: 'GitHub（走 gh-proxy 加速）', host: 'gh-proxy.com', custom: false }] },
+    destDir: 'C:\\Users\\Haha\\.dsh\\tools',
+    lastCheckAt: now - 60e3,
+    job: null,
+  } },
+  '/deps/download/status': { ok: true, job: null },
+  // 向导要真往前走，前几步的提交接口必须回 ok —— 不然点「保存并连接」拿到失败，
+  // setStep 不执行，就永远停在第一步，后面几步等于没测。
+  '/connect': { ok: true },
+  '/admin/add': { ok: true },
+  '/save': { ok: true },
 }
 const fetchJson = async (p) => {
   const path = String(p).replace('/wecom-bot/api', '').split('?')[0]
   return { json: async () => ROUTES[path] || { ok: false, message: 'no route ' + path } }
 }
 
-const TABS = ['连接', '用户', '自我', '功能', '日志']
+const TABS = ['连接', '用户', '自我', '功能', '依赖', '日志']
 
 async function main() {
   mkdirSync(OUT, { recursive: true })
@@ -238,19 +255,155 @@ async function main() {
     const must = [
       ['默认不会播放', '动图在手机企微里默认不播的提示'],
       ['动图 51 帧', '选完图「真发出去长什么样」的预告'],
-      ['视频浏览', '登录/yt-dlp/ASR 合并后的一个项'],
-      ['yt-dlp（B 站等站点要用，抖音不需要）', '夹在登录和 ASR 中间的 yt-dlp 安装提示'],
-      ['没装的话 B 站这类链接看不了；抖音不受影响', '没装 yt-dlp 时的安装说明'],
+      ['视频浏览', '登录/ASR 合并后的一个项'],
+      ['现在的状态', '视频能力的一行状态（不再贴安装说明）'],
       ['语音转文字（ASR）', '合并项里的 ASR 小节'],
     ]
     for (const [needle, what] of must) {
       if (!f.includes(needle)) { console.log(`  ❌ 功能页缺了：${what}（找不到「${needle}」）`); bad++ }
       else console.log(`  ✅ 功能页有：${what}`)
     }
-    // 顺序：yt-dlp 必须夹在「视频站登录」和「语音转文字」中间
-    const iLogin = f.indexOf('视频站登录'), iYtdlp = f.indexOf('yt-dlp（B 站等站点要用，抖音不需要）'), iAsr = f.indexOf('语音转文字（ASR）')
-    if (!(iLogin >= 0 && iLogin < iYtdlp && iYtdlp < iAsr)) { console.log('  ❌ 视频浏览三块顺序不对（应为 登录 → yt-dlp → ASR）'); bad++ }
-    else console.log('  ✅ 视频浏览三块顺序：登录 → yt-dlp → ASR')
+    // ffmpeg / yt-dlp 的安装卡已经搬去「依赖」页，功能页不该再出现它们
+    for (const [needle, what] of [['yt-dlp（B 站等站点要用', 'yt-dlp 安装卡'], ['ffmpeg（发视频过来要用', 'ffmpeg 安装卡']]) {
+      if (f.includes(needle)) { console.log(`  ❌ 功能页还留着：${what}（应该已经搬去依赖页）`); bad++ }
+      else console.log(`  ✅ 功能页已搬走：${what}`)
+    }
+    // 顺序：登录 → 状态 → ASR
+    const iLogin = f.indexOf('视频站登录'), iState = f.indexOf('现在的状态'), iAsr = f.indexOf('语音转文字（ASR）')
+    if (!(iLogin >= 0 && iLogin < iState && iState < iAsr)) { console.log('  ❌ 视频浏览顺序不对（应为 登录 → 状态 → ASR）'); bad++ }
+    else console.log('  ✅ 视频浏览顺序：登录 → 状态 → ASR')
+  }
+
+  // 「依赖」页：三样必须都在，每样都要有三个按钮，标题不许再带括号解释。
+  {
+    const d = readFileSync(join(OUT, '依赖.html'), 'utf8')
+    const must = [
+      ['ffmpeg', '一条 ffmpeg'],
+      ['yt-dlp', '一条 yt-dlp'],
+      ['语音转文字（ASR）', '一条 ASR'],
+      ['重新检测', '重新检测按钮'],
+      ['手动连接', '手动连接按钮'],
+      ['下载', '下载按钮'],
+    ]
+    for (const [needle, what] of must) {
+      if (!d.includes(needle)) { console.log(`  ❌ 依赖页缺了：${what}（找不到「${needle}」）`); bad++ }
+      else console.log(`  ✅ 依赖页有：${what}`)
+    }
+    // 老大明确要求删掉标题后面的括号解释：依赖页上 ffmpeg / yt-dlp 只能是光秃秃的名字
+    for (const [needle, what] of [['ffmpeg（', 'ffmpeg 的括号解释'], ['yt-dlp（', 'yt-dlp 的括号解释']]) {
+      if (d.includes(needle)) { console.log(`  ❌ 依赖页标题还带解释：${what}`); bad++ }
+      else console.log(`  ✅ 依赖页标题干净：${what} 已删掉`)
+    }
+    // ASR 是服务不是文件，不能给它下载按钮 —— 老大定的是「只做检测/手填/安装说明」
+    const asrCard = d.slice(d.indexOf('语音转文字（ASR）'))
+    const cut = asrCard.indexOf('ffmpeg') >= 0 ? asrCard.slice(0, asrCard.indexOf('ffmpeg')) : asrCard
+    if (cut.includes('下载中') || cut.includes('>下载<')) { console.log('  ❌ ASR 那条不该有下载按钮'); bad++ }
+    else console.log('  ✅ ASR 那条没有下载按钮（它是服务不是文件）')
+  }
+
+  // 引导向导：依赖这一屏是这次新加的，最容易出两种错 ——
+  // ①步骤名改了但 index 没跟着挪（用户点「下一步」永远停在原地）；
+  // ②依赖那一屏什么都没渲染（DepsSection 的 bare 分支写错就是白板一块）。
+  // 光看静态页签测不到，必须真把向导点开、一路点到依赖那步。
+  {
+    const root3 = mini.createRoot(Page, {})
+    await root3.run()
+    // 首屏只有外壳（hero + 标签栏），标签页内容是点出来才渲染的 —— 先切到「连接」。
+    const connTab = findByText(root3.getTree(), '连接').find((n) => n.type === 'button')
+    if (connTab) await root3.act(() => connTab.props.onClick())
+    // 概览页「重新走一遍向导」——文案是这句就一定在概览卡里
+    const opener = findByText(root3.getTree(), '重新走一遍向导').find((n) => n.type === 'button')
+    if (!opener) { console.log('  ❌ 找不到「重新走一遍向导」按钮'); bad++ }
+    else {
+      let t = await root3.act(() => opener.props.onClick())
+      const html0 = toHtml(t)
+      if (!/第 1 步 · 填凭据/.test(html0)) { console.log('  ❌ 向导第一步不对'); bad++ }
+      else console.log('  ✅ 向导能打开（第 1 步 · 填凭据）')
+
+      // 向导是盖在连接页上面的浮层，底下那页还在树里 —— 全树找「password」
+      // 会先命中连接页的 secret 输入框，填进去的是别人的 state。
+      // 所以下面所有查找都限定在 .wb-wizard-in 子树里。
+      const scope = () => {
+        const out = []
+        const walk = (n) => {
+          if (!n) return
+          if (Array.isArray(n)) { n.forEach(walk); return }
+          if (typeof n !== 'object' || !n.$$el) return
+          if (String(n.props?.className || '').split(' ').includes('wb-wizard-in')) { out.push(n); return }
+          ;(n.kids || []).forEach(walk)
+        }
+        walk(root3.getTree())
+        return out[0] || null
+      }
+      const inWizard = (text) => {
+        const w = scope()
+        return w ? findByText(w, text).filter((n) => n.type === 'button') : []
+      }
+      const wizardInput = (type) => {
+        const w = scope()
+        const out = []
+        const walk = (n) => {
+          if (!n) return
+          if (Array.isArray(n)) { n.forEach(walk); return }
+          if (typeof n !== 'object' || !n.$$el) return
+          if (n.type === 'input' && n.props?.type === type && n.props?.onChange) out.push(n)
+          ;(n.kids || []).forEach(walk)
+        }
+        if (w) walk(w)
+        return out
+      }
+
+      const pwd = wizardInput('password')[0]
+      if (!pwd) { console.log('  ❌ 第 1 步找不到 secret 输入框'); bad++ }
+      else {
+        t = await root3.act(() => pwd.props.onChange({ target: { value: 'fake-secret' } }))
+        const submit = inWizard('保存并连接')[0]
+        if (!submit) { console.log('  ❌ 第 1 步找不到「保存并连接」'); bad++ }
+        else t = await root3.act(() => submit.props.onClick())
+      }
+
+      // 第 2 步：「等会儿再填」是唯一不依赖输入的往前通路
+      const skipAdmin = inWizard('等会儿再填')[0]
+      if (!skipAdmin) { console.log('  ❌ 第 2 步点了没走到（找不到「等会儿再填」）'); bad++ }
+      else t = await root3.act(() => skipAdmin.props.onClick())
+
+      // 第 3 步：「就这个」→ 存准入模式 → 进装依赖
+      const pickMode = inWizard('就这个')[0]
+      if (!pickMode) { console.log('  ❌ 第 3 步点了没走到（找不到「就这个」）'); bad++ }
+      else t = await root3.act(() => pickMode.props.onClick())
+
+      const html3 = toHtml(t)
+      const got = (html3.match(/第 (\d) 步 · ([^<]+)/) || [])[1]
+      if (!/第 4 步 · 装依赖/.test(html3)) {
+        console.log('  ❌ 点不到「装依赖」那一步，当前是第 ' + got + ' 步')
+        bad++
+      } else {
+        const must = [
+          ['还差三样外部程序', '说明「要去装东西」的提示'],
+          ['ffmpeg', '依赖三行里的 ffmpeg'],
+          ['yt-dlp', '依赖三行里的 yt-dlp'],
+          ['下载', '下载按钮'],
+        ]
+        const miss = must.filter(([n]) => !html3.includes(n))
+        if (miss.length) { console.log('  ❌ 向导依赖步少了：' + miss.map(([, w]) => w).join('、')); bad++ }
+        else console.log('  ✅ 向导第 4 步 · 装依赖 渲染出三样依赖 + 说明')
+        // 只看向导自己那棵树：底下「连接」页本来就有 wb-page，
+        // 拿整页 html 判会把它的壳算到向导头上。
+        const wiz = toHtml(scope())
+        if (wiz.includes('wb-page')) { console.log('  ❌ 向导里不该套 wb-page（弹窗会被撑成整页）'); bad++ }
+        else console.log('  ✅ 向导里的依赖块没套 wb-page')
+
+        // 最后一步还在：依赖步不能把原来的 MCP 那屏顶掉
+        const next = findByText(root3.getTree(), '下一步').find((n) => n.type === 'button')
+        if (!next) { console.log('  ❌ 依赖步没有「下一步」'); bad++ }
+        else {
+          const t4 = await root3.act(() => next.props.onClick())
+          const html4 = toHtml(t4)
+          if (!/第 5 步 · 完成/.test(html4) || !html4.includes('MCP')) { console.log('  ❌ 点完依赖步没进到「完成」'); bad++ }
+          else console.log('  ✅ 第 5 步 · 完成 还在（MCP 那屏没被顶掉）')
+        }
+      }
+    }
   }
 
   console.log(bad ? `\n❌ ${bad} 个标签页有问题` : `\n✅ ${TABS.length} 个标签页都渲染出来了 → ${OUT}`)

@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync } from 'node:fs'
 
 const HOME = process.env.DSH_HOME || join(process.env.USERPROFILE || process.env.HOME || homedir(), '.dsh')
+export { HOME }
 export const DATA_DIR = join(process.env.DSH_HOME || join(process.env.USERPROFILE || homedir(), '.dsh'), 'plugins-data', 'wecom-bot')
 const CONFIG_FILE = join(DATA_DIR, 'config.json')
 
@@ -113,6 +114,17 @@ export const DEFAULTS = {
   history: {
     enabled: true,
   },
+
+  // ---- 依赖（ffmpeg / yt-dlp / 语音服务）----
+  // 下载源开放给用户改：迟早会有某个源换域名或者被墙，那时候改一下配置就能救回来，
+  // 不该逼用户等我们发新版。空对象 = 用代码里内置的源表（src/deps/download.js）。
+  //   sources:    { ffmpeg: [{id,label,url,sumUrl?,sumName?}], ytdlp: [...] }
+  //   manualDirs: { ffmpeg: 'D:/tools', ytdlp: 'D:/tools' }  ← 「手动连接」选过的目录
+  deps: {
+    sources: {},
+    manualDirs: {},
+    lastCheckAt: 0,
+  },
 }
 
 function deepClone(o) {
@@ -120,16 +132,28 @@ function deepClone(o) {
 }
 
 /**
+ * 这几个键是「用户自由填的字典」，键名事先不知道（依赖名是新加的就会有新键）。
+ * merge 默认只认 base 里已有的键，不特殊处理的话用户填的源会被静默丢掉 ——
+ * 那种 bug 表现是「我明明改了配置，重启后又变回去了」，极难查。
+ */
+const FREE_FORM = new Set(['deps.sources', 'deps.manualDirs'])
+
+/**
  * 把 patch 深合并进 base（只认 base 里有的键，`v !== undefined` 才覆盖）。
  * 也是 /save 的增量更新语义：只传改动的字段，没传的不动。
  */
-export function merge(base, patch) {
+export function merge(base, patch, path = '') {
   const out = deepClone(base)
   if (!patch || typeof patch !== 'object') return out
   for (const [k, v] of Object.entries(patch)) {
+    const here = path ? `${path}.${k}` : k
+    if (FREE_FORM.has(here)) {
+      out[k] = { ...(out[k] || {}), ...deepClone(v || {}) }
+      continue
+    }
     if (!(k in out)) continue
     if (Array.isArray(out[k])) { out[k] = Array.isArray(v) ? v : out[k]; continue }
-    if (out[k] && typeof out[k] === 'object') { out[k] = merge(out[k], v); continue }
+    if (out[k] && typeof out[k] === 'object') { out[k] = merge(out[k], v, here); continue }
     if (v !== undefined) out[k] = v
   }
   return out
@@ -274,6 +298,36 @@ function normalize(c) {
   c.allow.users = dedupe(c.allow.users.map(asUser).filter((u) => u.userId), (u) => u.userId)
   c.allow.groups = dedupe(c.allow.groups.map(asGroup).filter((g) => g.chatId), (g) => g.chatId)
   c.accessMode = ACCESS_MODES.includes(c.accessMode) ? c.accessMode : 'whitelist'
+
+  // 依赖：只保留给得成样的东西。源表里一条源至少得有个 https 地址，
+  // 不然存进去的就是个永远连不上的空壳，用户还以为自己配好了。
+  c.deps = c.deps && typeof c.deps === 'object' ? c.deps : {}
+  const cleanSources = {}
+  if (c.deps.sources && typeof c.deps.sources === 'object') {
+    for (const [dep, list] of Object.entries(c.deps.sources)) {
+      const ok = (Array.isArray(list) ? list : [])
+        .filter((s) => s && typeof s === 'object')
+        .filter((s) => /^https:\/\//i.test(String(s.url || '').trim()))
+        .map((s, i) => ({
+          id: String(s.id || `custom-${i}`).slice(0, 40),
+          label: String(s.label || '自定义源').slice(0, 60),
+          url: String(s.url).trim(),
+          sumUrl: String(s.sumUrl || '').trim(),
+          sumName: String(s.sumName || '').trim(),
+        }))
+      if (ok.length) cleanSources[dep] = ok
+    }
+  }
+  c.deps.sources = cleanSources
+  const cleanDirs = {}
+  if (c.deps.manualDirs && typeof c.deps.manualDirs === 'object') {
+    for (const [dep, dir] of Object.entries(c.deps.manualDirs)) {
+      const v = String(dir || '').trim()
+      if (v) cleanDirs[dep] = v
+    }
+  }
+  c.deps.manualDirs = cleanDirs
+  c.deps.lastCheckAt = Number(c.deps.lastCheckAt) || 0
   return c
 }
 

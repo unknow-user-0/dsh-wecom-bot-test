@@ -14,7 +14,7 @@ import { join, dirname, basename, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash, randomUUID } from 'node:crypto'
 
-import { loadConfig, saveConfig, publicConfig, merge, DATA_DIR } from './core/config.js'
+import { loadConfig, saveConfig, publicConfig, merge, DATA_DIR, HOME } from './core/config.js'
 import { settleIdentity, clearIdentity, switchNotice, IDENTITY_KEY } from './core/identity.js'
 import { createLogger, recentLogs, redact, debugEnabled, setDebugEnabled } from './core/logger.js'
 import { fireAndForget } from './core/safe.js'
@@ -45,6 +45,8 @@ import { buildVideoTools } from './tools/video.js'
 import { createBrowserManager } from './browser/manager.js'
 import { createVideoLogin } from './video/login.js'
 import { exposeYtdlp, exposeFfmpeg } from './video/binaries.js'
+import { depsSnapshot, DOWNLOADABLE } from './deps/probe.js'
+import * as downloadJob from './deps/download.js'
 import { createDouyinResolver } from './video/douyin.js'
 import { createDouyinWatch } from './video/douyin-watch.js'
 import { buildDouyinTools } from './tools/douyin.js'
@@ -854,6 +856,22 @@ export function apply(ctx) {
   // 而大家习惯把 exe 平铺在 tools/ 下 —— 所以这里探到就写 DSH_FFMPEG_PATH。
   // 必须在 buildVideoTools 之前：上游注册工具时会读一次环境变量。
   const ffmpegInfo = exposeFfmpeg({ log })
+  // 上面两个是「启动那一刻」的快照，不能作为唯一真相：用户在面板上点「重新检测」
+  // 或者刚下载完 ffmpeg，快照还是旧的。所以另存一份可重算的，
+  // 面板读的是这一份（见 depsNow()）。闭包里的快照只在 needRestart 判定时用到：
+  // 「现在探到的路径」和「启动时告诉上游的路径」不一样 → 要重启才能生效。
+  let asrLast = null
+  let depsCache = null
+  /** 重算依赖状态。探测本身很便宜（几个 stat），不需要缓存过期策略 */
+  function depsNow() {
+    depsCache = depsSnapshot({
+      asr: asrLast,
+      manualDirs: cfg.deps?.manualDirs || {},
+      boot: { ffmpeg: ffmpegInfo?.path || '', ytdlp: ytdlpInfo?.path || '' },
+    })
+    return depsCache
+  }
+
   // 抖音得绕开 yt-dlp：Argus 签名墙把它的 web detail 接口打成了 403（真机实测见
   // src/video/douyin.js 顶部）。这里把浏览器抠直链那条路递给视频工具，
   // 让 video_* 在执行前把抖音链接换成「已下好的本地 mp4」。
@@ -1045,18 +1063,24 @@ export function apply(ctx) {
     // ffmpeg 单独算一份状态：它决定「视频能不能真的解析」，
     // 和「dsh-video-storyboard 装没装」是两件独立的事 ——
     // 上游包装上了但 ffmpeg 缺，工具照样注册成功，用户一发视频才炸。
-    const ff = ffmpegInfo || { ok: false, path: '', probe: '', reason: '还没检查', code: 'ENOENT' }
+    //
+    // ffmpeg / yt-dlp 读 depsNow()（可重算）而不是启动快照：
+    // 用户在依赖页点了「重新检测」或者刚下载完，这里必须立刻反映出来，
+    // 否则面板会出现「依赖页说装了、功能区说没装」的自相矛盾。
+    const deps = depsNow()
+    const ff = deps.ffmpeg
     const ffmpeg = {
       ok: Boolean(ff.ok),
       path: ff.path || '',
       probe: ff.probe || '',
       code: ff.code || '',
-      reason: ff.ok ? '' : (ff.reason || '没找到 ffmpeg'),
+      reason: ff.ok ? '' : (ff.hint || '没找到 ffmpeg'),
       // 缺它时用户该做什么，写死在返回值里让面板照抄 —— 面板不该自己编安装说明
-      hint: ff.ok ? '' : '视频抽帧需要 ffmpeg。下载 ffmpeg.exe 放到 ~/.dsh/tools 目录下，插件会自动接上。',
+      hint: ff.ok ? '' : '视频抽帧需要 ffmpeg。依赖页可以直接下载，也可以把 ffmpeg.exe 放到 ~/.dsh/tools 目录下。',
+      needRestart: Boolean(ff.needRestart),
     }
     const r = videoReport
-    if (!r) return { state: 'loading', message: '还在接', tools: [], ffmpeg: '', ffmpegInfo, dir: '', ytdlp: ytdlpInfo }
+    if (!r) return { state: 'loading', message: '还在接', tools: [], ffmpeg: '', ffmpegInfo, dir: '', ytdlp: deps.ytdlp }
     const ok = Array.isArray(r.ok) ? r.ok : []
     const failed = Array.isArray(r.failed) ? r.failed : []
     const mountFailed = Array.isArray(r.mountFailed) ? r.mountFailed : []
@@ -1073,7 +1097,7 @@ export function apply(ctx) {
       ffmpegInfo,
       dir: r.dir || '',
       // yt-dlp 决定「链接能不能看」（抖音/B站），ffmpeg 决定「能不能合流成片」，两件事
-      ytdlp: ytdlpInfo,
+      ytdlp: deps.ytdlp,
       // 上游工具要 ctx.attachments.saveImage 才能把分镜图提交成附件，缺了只能出纯文本
       canSaveImage: typeof ctx.attachments?.saveImage === 'function',
     }
@@ -1082,9 +1106,11 @@ export function apply(ctx) {
   /** ASR 自检：交给 asr 模块（它读 $DSH_HOME/asr.json 并探活），这里只保留 /state 的字段形状 */
   async function asrSelfCheck() {
     try {
-      return await asr.status()
+      asrLast = await asr.status()
+      return asrLast
     } catch (error) {
-      return { state: 'missing', baseUrl: '', hostService: false, message: error.message }
+      asrLast = { state: 'missing', baseUrl: '', hostService: false, message: error.message }
+      return asrLast
     }
   }
 
@@ -1147,6 +1173,142 @@ export function apply(ctx) {
     return asr.useDiscovered(body.script, body.baseUrl)
   })
   route('/asr/hint', () => asr.installHint())
+
+  // ---------- 依赖（ffmpeg / yt-dlp / 语音服务）----------
+  // 这一页要能回答三个问题：装没装、在哪儿、没装怎么办。
+  // 所以除了「检测」，还给了「手动连接」（弹系统选目录）和「下载」。
+  route('/deps', async () => ({ ok: true, deps: await depsReport() }))
+
+  /** 重新检测：重算 + 记下时间。检测 ≠ 生效，needRestart 字段会说明 */
+  route('/deps/recheck', async () => {
+    const deps = await depsReport()
+    cfg = saveConfig({ ...cfg, deps: { ...cfg.deps, lastCheckAt: Date.now() } })
+    return { ok: true, deps, lastCheckAt: cfg.deps.lastCheckAt }
+  })
+
+  /**
+   * 手动连接：弹系统的文件夹选择器，让用户自己指一个目录。
+   *
+   * 为什么是「选目录」不是「选文件」：宿主的 directoryPicker 只提供目录级选择
+   * （见 cordis_inspect 的 directoryPickerController）。退而求其次但够用 ——
+   * 用户把 ffmpeg.exe 放哪个目录，指那个目录就行，文件名由我们按约定去找。
+   * 拿不到选择器时把 candidates 返回去，面板改成输入框让用户填绝对路径。
+   */
+  route('/deps/pick', async (req) => {
+    const body = await readBody(req)
+    const dep = String(body.dep || '')
+    if (!DOWNLOADABLE.includes(dep)) return { ok: false, message: '这个依赖不支持手动指定' }
+    const picker = (() => { try { return ctx.get?.('directoryPickerController') } catch { return null } })()
+    if (!picker || typeof picker.pick !== 'function') {
+      return { ok: false, fallback: true, message: '这个宿主的版本没有文件夹选择器，请直接填目录路径' }
+    }
+    let dir = null
+    try {
+      dir = await picker.pick(new AbortController().signal)
+    } catch (error) {
+      return { ok: false, fallback: true, message: `选择器打不开：${error?.message || error}` }
+    }
+    if (!dir) return { ok: false, canceled: true }
+    // 选完立刻落到配置里：用户点完按钮看不到变化会以为没生效
+    const next = { ...cfg.deps, manualDirs: { ...cfg.deps.manualDirs, [dep]: dir } }
+    cfg = saveConfig({ ...cfg, deps: next })
+    return { ok: true, dir, deps: await depsReport() }
+  })
+
+  /** 手动填目录（选择器不可用时的退路） */
+  route('/deps/dir', async (req) => {
+    const body = await readBody(req)
+    const dep = String(body.dep || '')
+    if (!DOWNLOADABLE.includes(dep)) return { ok: false, message: '这个依赖不支持手动指定' }
+    const dir = String(body.dir || '').trim()
+    const next = { ...cfg.deps, manualDirs: { ...cfg.deps.manualDirs } }
+    if (dir) next.manualDirs[dep] = dir
+    else delete next.manualDirs[dep]
+    cfg = saveConfig({ ...cfg, deps: next })
+    return { ok: true, deps: await depsReport() }
+  })
+
+  /**
+   * 下载。立刻返回 job，不阻塞请求 —— 面板靠 /deps/download/status 轮询进度。
+   * 为什么不等着：ffmpeg 那一套七十多兆，慢的时候要一分多钟，
+   * 同步等的话面板会转圈到用户以为死机，中途也没法显示「下到哪了」。
+   */
+  route('/deps/download', async (req) => {
+    const body = await readBody(req)
+    const dep = String(body.dep || '')
+    if (!DOWNLOADABLE.includes(dep)) return { ok: false, message: '这个依赖不能下载安装' }
+    const running = downloadJob.currentJob()
+    if (running && !running.done) return { ok: false, message: '已经有一个在下了，等它完成' }
+
+    const destDir = join(HOME, 'tools')
+    downloadJob.beginJob(dep)
+    const sources = Array.isArray(cfg.deps?.sources?.[dep]) && cfg.deps.sources[dep].length ? cfg.deps.sources[dep] : undefined
+    fireAndForget((async () => {
+      try {
+        const r = await downloadJob.downloadWithFallback({
+          dep,
+          destDir,
+          sources,
+          log,
+          askModel,
+          dsh: ctx,
+          target: await resolveModel(ctx, cfg),
+        })
+        downloadJob.setPhase('done', r.ok ? '下载完成' : '下载失败')
+        const j = downloadJob.currentJob()
+        if (j) { j.ok = Boolean(r.ok); j.done = true; j.endedAt = Date.now(); j.result = r }
+        log.info(`依赖下载完成：${dep} → ${r.path || destDir}（${downloadJob.humanBytes(r.bytes || 0)}，来自 ${r.source}）`)
+        // 下完立刻重算一次：文件已经在磁盘上了，检测结果必须马上变
+        depsNow()
+      } catch (error) {
+        const j = downloadJob.currentJob()
+        if (j) { j.done = true; j.ok = false; j.endedAt = Date.now(); j.error = String(error?.message || error) }
+        downloadJob.setPhase('failed', String(error?.message || error))
+        log.warn(`依赖下载失败：${dep} —— ${error?.message || error}`)
+      }
+    })(), `下载 ${dep}`, log, 'debug')
+    return { ok: true, started: true, job: downloadJob.currentJob() }
+  })
+
+  route('/deps/download/status', () => {
+    const j = downloadJob.currentJob()
+    if (!j) return { ok: true, job: null }
+    // result 里只有路径/大小这类信息，没有敏感内容，整包给前端
+    return { ok: true, job: { ...j } }
+  })
+
+  // 清掉「上一次下载的结果」。面板在下载失败后会留着那条失败信息给用户看，
+  // 用户看够了点「知道了」就走这个 —— 没有它，那条红字要挂到下次重启。
+  route('/deps/download/clear', () => { downloadJob.clearJob(); return { ok: true } })
+
+  /** 依赖页要的全部数据：三样状态 + 源表 + 能不能下载 */
+  async function depsReport() {
+    await asrSelfCheck()
+    const deps = depsNow()
+    return {
+      ...deps,
+      sources: {
+        ffmpeg: downloadSourceList('ffmpeg'),
+        ytdlp: downloadSourceList('ytdlp'),
+      },
+      destDir: join(HOME, 'tools'),
+      lastCheckAt: cfg.deps?.lastCheckAt || 0,
+      job: downloadJob.currentJob(),
+    }
+  }
+
+  /** 面板上展示的源清单：内置的 + 用户自己加的，标明哪个在用 */
+  function downloadSourceList(dep) {
+    const custom = cfg.deps?.sources?.[dep]
+    const list = Array.isArray(custom) && custom.length ? custom : null
+    return (list || downloadJob.SOURCES[dep] || []).map((s) => ({
+      id: s.id || '',
+      label: s.label || s.id || '源',
+      host: (() => { try { return new URL(s.url).host } catch { return '' } })(),
+      custom: Boolean(list),
+    }))
+  }
+
   route('/save', async (req) => {
     const body = await readBody(req)
     // 面板传 { config: {...} }；也接受直接摊平传（脚本/curl 方便）
