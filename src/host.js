@@ -36,6 +36,7 @@ import { createMerger } from './chat/merge.js'
 import { createPlaceholder } from './chat/placeholder.js'
 import { createBackfill } from './chat/backfill.js'
 import { normalizeInbound, attachInboundImage, attachInboundFile } from './chat/inbound.js'
+import { KERNEL_IMAGE_MIMES } from './wecom/media.js'
 import { listPersonas, readPersona, savePersona, deletePersona, createPersona, personaText, rulesText } from './persona/personas.js'
 import * as memory from './memory/store.js'
 import { buildTools } from './tools/wecom.js'
@@ -43,7 +44,7 @@ import { buildBrowserTools } from './tools/browser.js'
 import { buildVideoTools } from './tools/video.js'
 import { createBrowserManager } from './browser/manager.js'
 import { createVideoLogin } from './video/login.js'
-import { exposeYtdlp } from './video/binaries.js'
+import { exposeYtdlp, exposeFfmpeg } from './video/binaries.js'
 import { createDouyinResolver } from './video/douyin.js'
 import { createDouyinWatch } from './video/douyin-watch.js'
 import { buildDouyinTools } from './tools/douyin.js'
@@ -569,6 +570,7 @@ export function apply(ctx) {
 
       // 附件
       const attachments = []
+      const droppedImages = []
       for (const img of first.images || []) {
         // admitImage 返回的已经是登记好的完整块 { type:'image', attachment:<ref> }。
         // 绝不能再套一层 { type:'image', attachment:<那块> } —— 套壳会被写进会话历史，
@@ -576,8 +578,16 @@ export function apply(ctx) {
         // 连后面发的纯文字也一起卡死。登记失败时返回 null，下面 filter 会滤掉。
         const block = await admitImage(img)
         if (block) attachments.push(block)
+        else droppedImages.push(img?.mimeType || '未知格式')
       }
       let promptText = merged
+      // 图被内核拒掉时必须在正文里留一句，否则模型只看到「[图片]」两个字，
+      // 会当成「图我看到了但没什么可说」而对着一片空白编内容。
+      if (droppedImages.length) {
+        const types = [...new Set(droppedImages)].join('、')
+        promptText += `\n\n[系统提示：对方发来 ${droppedImages.length} 张图（${types}），`
+          + '那个格式这台机器读不了，你并没有看到图。如实告诉对方换个格式（JPG/PNG）重发，不要猜图里是什么。]'
+      }
       for (const f of first.files || []) {
         const p = saveInboundFile(first, f)
         if (p) promptText += `\n\n[对方发来一个文件，已存到：${p}]`
@@ -606,7 +616,34 @@ export function apply(ctx) {
     })
   }
 
+  /**
+   * 内核到底收哪些图片格式。
+   *
+   * 优先问内核自己（`ctx.attachments.imageLimits.mediaTypes`）—— 它才是唯一权威，
+   * 我们今天以为是 png/jpeg/webp/gif，明天内核加了 avif 我们不用改代码。
+   * 拿不到（老版本没有这个字段 / attachments 是 Proxy 探不进去）就退回常量。
+   * @returns {string[]} 空数组 = 不知道，调用方别据此拒绝
+   */
+  function kernelImageTypes() {
+    try {
+      const list = ctx.attachments?.imageLimits?.mediaTypes
+      if (Array.isArray(list) && list.length) return list.map(String)
+    } catch (error) {
+      log.debug(`读不到内核的图片格式清单：${error.message}`)
+    }
+    return []
+  }
+
   async function admitImage(img) {
+    const accepted = kernelImageTypes()
+    // 先自己拦一道：内核拒绝时抛的是 UNSUPPORTED_IMAGE_TYPE，消息对用户没有任何意义，
+    // 而且这一抛是在 prompt 组装中途，人只会看到「发了图没反应」。在这里先认出来，
+    // 换成人话塞进 prompt，让模型能如实告诉对方「你这个格式我看不了」。
+    if (accepted.length && img?.mimeType && !accepted.includes(img.mimeType)) {
+      const why = `图是 ${img.mimeType}，内核只收 ${accepted.join(' / ')}`
+      log.warn(`图片接不进来：${why}（这台机器转不了，图会被跳过）`)
+      return null
+    }
     try {
       // 内核 @deepseek-ai/dsh-attachment 只读顶层 data/source 之外的扁平字段：
       // isEncodedImage 认 type:'image'，saveInput 直接读 image.data → Buffer.from(base64)。
@@ -615,7 +652,12 @@ export function apply(ctx) {
       const admitted = await ctx.attachments?.admitPromptContent?.(content)
       return Array.isArray(admitted) ? admitted[0] : null
     } catch (error) {
-      log.debug(`图片接不进来：${error.message}`)
+      // 这条以前是 debug —— 等于「图发丢了但日志里查不到」，最典型的新用户第一张图翻车。
+      // 升到 warn：管理员打开日志栏就能看到，而不是去猜模型为什么不理图。
+      log.warn(`图片接不进来（${img?.mimeType || '未知格式'}，${img?.data?.length || 0} 字节）：${error?.message || error}`)
+      if (error?.code === 'UNSUPPORTED_IMAGE_TYPE') {
+        log.warn(`内核不接受这个图片格式。它收的是：${(accepted.length ? accepted : KERNEL_IMAGE_MIMES).join(' / ')}`)
+      }
       return null
     }
   }
@@ -807,6 +849,11 @@ export function apply(ctx) {
   // DSH_YTDLP_PATH / PATH / pip 脚本目录三条路，而 DSH 桌面版读不到用户 setx 设的环境变量，
   // 用户把 exe 放 ~/.dsh/tools/ 下时三条路全落空（真机上 tried=[]，抖音链接一律报找不到）。
   const ytdlpInfo = exposeYtdlp({ log })
+  // ffmpeg 同理，而且更要紧：DSH 桌面版根本不自带 ffmpeg（asar 里扫不到），
+  // 用户不手动装的话视频一条也抽不出帧。上游只认 tools/ffmpeg/bin/ 这种正式位置，
+  // 而大家习惯把 exe 平铺在 tools/ 下 —— 所以这里探到就写 DSH_FFMPEG_PATH。
+  // 必须在 buildVideoTools 之前：上游注册工具时会读一次环境变量。
+  const ffmpegInfo = exposeFfmpeg({ log })
   // 抖音得绕开 yt-dlp：Argus 签名墙把它的 web detail 接口打成了 403（真机实测见
   // src/video/douyin.js 顶部）。这里把浏览器抠直链那条路递给视频工具，
   // 让 video_* 在执行前把抖音链接换成「已下好的本地 mp4」。
@@ -995,18 +1042,35 @@ export function apply(ctx) {
 
   /** 看视频链路自检：模块找没找到 / 工具实际挂上几个 / ffmpeg 在不在 / yt-dlp 接没接上 / 附件服务可用否 */
   function videoSelfCheck() {
+    // ffmpeg 单独算一份状态：它决定「视频能不能真的解析」，
+    // 和「dsh-video-storyboard 装没装」是两件独立的事 ——
+    // 上游包装上了但 ffmpeg 缺，工具照样注册成功，用户一发视频才炸。
+    const ff = ffmpegInfo || { ok: false, path: '', probe: '', reason: '还没检查', code: 'ENOENT' }
+    const ffmpeg = {
+      ok: Boolean(ff.ok),
+      path: ff.path || '',
+      probe: ff.probe || '',
+      code: ff.code || '',
+      reason: ff.ok ? '' : (ff.reason || '没找到 ffmpeg'),
+      // 缺它时用户该做什么，写死在返回值里让面板照抄 —— 面板不该自己编安装说明
+      hint: ff.ok ? '' : '视频抽帧需要 ffmpeg。下载 ffmpeg.exe 放到 ~/.dsh/tools 目录下，插件会自动接上。',
+    }
     const r = videoReport
-    if (!r) return { state: 'loading', message: '还在接', tools: [], ffmpeg: '', dir: '', ytdlp: ytdlpInfo }
+    if (!r) return { state: 'loading', message: '还在接', tools: [], ffmpeg: '', ffmpegInfo, dir: '', ytdlp: ytdlpInfo }
     const ok = Array.isArray(r.ok) ? r.ok : []
     const failed = Array.isArray(r.failed) ? r.failed : []
     const mountFailed = Array.isArray(r.mountFailed) ? r.mountFailed : []
+    // 状态不能只看工具挂没挂上：工具在、ffmpeg 缺，实际用起来仍然「发视频没反应」。
+    // 这种「半残」必须报出来，否则用户会以为是插件坏了。
+    const brokenBecause = ok.length > 0 ? (ffmpeg.ok ? '' : '缺 ffmpeg') : (r.reason || '')
     return {
-      state: ok.length > 0 ? 'ok' : 'broken',
-      message: r.reason || '',
+      state: ok.length > 0 ? (ffmpeg.ok ? 'ok' : 'degraded') : 'broken',
+      message: brokenBecause,
       tools: ok.map((t) => t.name),
       failed,
       mountFailed,
-      ffmpeg: r.ffmpeg || '',
+      ffmpeg: r.ffmpeg || ffmpeg.path,
+      ffmpegInfo,
       dir: r.dir || '',
       // yt-dlp 决定「链接能不能看」（抖音/B站），ffmpeg 决定「能不能合流成片」，两件事
       ytdlp: ytdlpInfo,

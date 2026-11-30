@@ -192,6 +192,70 @@ export function looksLikeVideo(buffer) {
   return b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3
 }
 
+/**
+ * DSH 内核接受的图片 MIME。
+ *
+ * 这个清单不是我们定的，是内核定的 —— `@deepseek-ai/dsh-attachment-local` 里
+ * `imageLimits.mediaTypes` 硬编码就是这四个（`Object.freeze(['image/png',
+ * 'image/jpeg', 'image/webp', 'image/gif'])`）。往里塞 `image/heic` 会在
+ * `admitPromptContent()` 阶段抛 `UNSUPPORTED_IMAGE_TYPE`。
+ *
+ * 最好是用 `ctx.attachments.imageLimits.mediaTypes`（内核会如实报），
+ * 但这个常量要给出站、面板、测试三处用，那些地方拿不到 ctx，所以保留一份兜底。
+ */
+export const KERNEL_IMAGE_MIMES = Object.freeze([
+  'image/png', 'image/jpeg', 'image/webp', 'image/gif',
+])
+
+/** 内核收不收这种图（返回 boolean，调用点不用关心底层是数组还是 Set） */
+export function kernelAcceptsImage(mimeType) {
+  return KERNEL_IMAGE_MIMES.includes(String(mimeType || ''))
+}
+
+/**
+ * 把一张图收拾成内核收得下的样子。
+ *
+ * 为什么要这一步：iPhone 拍的原图是 HEIC，`sniffImageMime` 如实报 `image/heic`，
+ * 内核不认 → `admitPromptContent` 抛错 → 入站那边 catch 掉 → 模型只看到「[图片]」。
+ * 对用户来说就是「发了图，机器人当没看见」，而且日志里只有 debug 级一行。
+ *
+ * 关键坑：不能指望 `fitImageToBudget` 顺手转码 —— 它开头有「≤1.4MB 原样返回」的
+ * 快路径，小 HEIC 连 sharp 都碰不到就进内核了。所以这里必须**独立于体积**判断。
+ *
+ * @returns {Promise<{data:Buffer, mimeType:string, converted:boolean, reason:string}>}
+ *   converted=false 且 mimeType 仍不被内核接受 = 转不了（多半没装 sharp），
+ *   调用方必须据此给出可见的提示，绝不能静默继续。
+ */
+export async function toKernelImage(buffer, mimeType, requireFn) {
+  const mime = String(mimeType || '')
+  if (kernelAcceptsImage(mime)) return { data: Buffer.from(buffer), mimeType: mime, converted: false, reason: '' }
+
+  const sharp = getSharp(requireFn)
+  if (!sharp) {
+    return { data: Buffer.from(buffer), mimeType: mime, converted: false, reason: `这台机器上没装 sharp，转不了 ${mime}` }
+  }
+  try {
+    // 统一转 JPEG：HEIC/AVIF/BMP 都是内核不认的，而 JPEG 是所有内核版本都认的。
+    // 透明背景拍平到白底（JPEG 没有 alpha），否则透明区会变成黑色一团。
+    const out = await sharp(buffer, { failOn: 'none' })
+      .rotate()
+      .flatten({ background: '#ffffff' })
+      .jpeg({ quality: 90, mozjpeg: true })
+      .toBuffer()
+    if (out.length === 0) {
+      return { data: Buffer.from(buffer), mimeType: mime, converted: false, reason: `${mime} 转码出来是空的` }
+    }
+    return { data: out, mimeType: 'image/jpeg', converted: true, reason: '' }
+  } catch (error) {
+    return {
+      data: Buffer.from(buffer),
+      mimeType: mime,
+      converted: false,
+      reason: `${mime} 转码失败（${error instanceof Error ? error.message : String(error)}）`,
+    }
+  }
+}
+
 /** 引擎单图预算 2 MiB，手机直出照片动辄十几 MB，不压就会被整张丢掉 */
 const IMAGE_FIT_TARGET = 1_400_000
 /**

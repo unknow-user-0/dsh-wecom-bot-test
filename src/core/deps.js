@@ -13,7 +13,13 @@ import { fileURLToPath } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
 
-function bases() {
+/**
+ * 所有可能装着依赖的目录，按优先级排列。
+ *
+ * 导出它是给「需要的不是一个模块本体、而是一个目录」的场景用（比如
+ * dsh-video-storyboard 要拼 `src/storyboard/register.js`，得先知道包装在哪）。
+ */
+export function bases() {
   const out = [join(here, '..', '..')] // 插件根
   // 两个 home 都要看：DSH_HOME（可能是用户指定的数据目录）和真正的 ~/.dsh。
   // 之所以两个都看：有人把 DSH_HOME 指到别处（测试、便携版），依赖包仍可能装在 ~/.dsh 下。

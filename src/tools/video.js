@@ -20,19 +20,27 @@ import { createRequire } from 'node:module'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { bases } from '../core/deps.js'
+import { probeFfmpeg } from '../video/binaries.js'
 
-/** 找 dsh-video-storyboard 的安装目录：先本插件，再 DSH profile，再环境变量。 */
+/**
+ * 找 dsh-video-storyboard 的安装目录。
+ *
+ * 顺序：显式环境变量 → 调用方给的 extraPaths → `core/deps.js` 那套（插件自身
+ * node_modules、**所有** DSH profile、DSH_HOME、cwd）。
+ *
+ * ⚠ 以前这里写死 `$DSH_HOME/profiles/desktop/node_modules` ——
+ * 只在「profile 恰好叫 desktop」的机器上找得到。用户装到 web / 自定义 profile，
+ * 甚至只是把插件装在自己项目里（profile 名跟 DSH 无关），就永远找不到，
+ * 表现为「视频工具一个都没挂上、发视频没反应」，而且日志只说「没装」，
+ * 用户会很确定地认为自己装了（他确实装了）。所以这里必须扫全部 profile。
+ */
 export function findVideoPlugin({ extraPaths = [] } = {}) {
   const tries = []
   const push = (base) => { if (base) tries.push(base) }
   push(process.env.DSH_VIDEO_STORYBOARD_DIR)
   for (const base of extraPaths) push(base)
-  push(process.cwd())
-  try {
-    const home = process.env.DSH_HOME || join(process.env.USERPROFILE || process.env.HOME || '', '.dsh')
-    push(join(home, 'profiles', 'desktop', 'node_modules'))
-    push(join(home, 'node_modules'))
-  } catch {}
+  for (const base of bases()) push(base)
   for (const base of tries) {
     try {
       const req = createRequire(join(base, 'noop.js'))
@@ -45,27 +53,13 @@ export function findVideoPlugin({ extraPaths = [] } = {}) {
   return null
 }
 
-/** ffmpeg 在不在。它自己的定位顺序很长，这里只做「有没有」的粗判，用来给面板提示。 */
+/**
+ * ffmpeg 在不在。判定交给 `video/binaries.js`（和启动时喂给上游的是同一份逻辑），
+ * 这里只把它翻译成「给面板看的一句话」——两处各写一套必然走岔。
+ */
 export function findFfmpeg({ dataDir } = {}) {
-  const cands = []
-  const home = process.env.DSH_HOME || ''
-  if (process.env.DSH_FFMPEG_PATH) cands.push(process.env.DSH_FFMPEG_PATH)
-  if (process.env.FFMPEG_PATH) cands.push(process.env.FFMPEG_PATH)
-  if (process.env.DSH_FFMPEG_DIR) cands.push(join(process.env.DSH_FFMPEG_DIR, 'ffmpeg.exe'))
-  if (home) {
-    // `$DSH_HOME/tools/ffmpeg.exe` 这条必须有：DSH 桌面版自带工具就平铺在 tools/ 下
-    // （yt-dlp 也是这个位置，见 src/video/binaries.js 的 ytdlpCandidates）。
-    // 漏了它就会出现「机器上明明有 ffmpeg，面板却说没装」。
-    cands.push(join(home, 'tools', 'ffmpeg.exe'))
-    cands.push(join(home, 'tools', 'ffmpeg', 'bin', 'ffmpeg.exe'))
-    cands.push(join(home, 'bin', 'ffmpeg.exe'))
-  }
-  if (dataDir) {
-    cands.push(join(dataDir, 'tools', 'ffmpeg.exe'))
-    cands.push(join(dataDir, 'tools', 'ffmpeg', 'bin', 'ffmpeg.exe'))
-  }
-  const hit = cands.find((p) => p && existsSync(p))
-  return hit || ''
+  const found = probeFfmpeg({ cwd: dataDir })
+  return found.path || ''
 }
 
 /**
@@ -204,6 +198,11 @@ export async function buildVideoTools({ ctx, log, douyin, asr } = {}) {
     return none('没装 dsh-video-storyboard')
   }
   const ffmpeg = findFfmpeg()
+  // 没 ffmpeg 时工具照样能注册成功（它们只是 shell 出去调命令），用户发视频过来才会炸，
+  // 而且那时报错藏在工具结果里，管理员根本不会去看。这里提前说一句，日志栏一眼可见。
+  if (!ffmpeg) {
+    log?.warn?.('没找到 ffmpeg：看视频工具装上了，但发视频过来会解析失败（抽帧/合流都要它）')
+  }
   let mod
   try {
     mod = await import(pathToFileURL(found.register).href)

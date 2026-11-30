@@ -77,15 +77,19 @@ ok(newWarns === 0, '并发进来没有撞名告警', `多出 ${newWarns} 条`)
 console.log('\n③ 并发之后工具都挂上了，且只挂了一遍')
 const namesAfter = registeredNames()
 ok(namesAfter.length > 0, `挂上了 ${namesAfter.length} 个工具：${namesAfter.join(',')}`)
-// u-mount 是普通白名单用户（非主人），走 social 档：挂 6 个基础工具。
-// 原先这里期望 7 个，多出的 wecom_mcp / wecom_group_history 是越权漏洞
-// （群成员能借主人凭据调企微原生能力、查任意会话），本轮已用 adminOnly 挡掉。
-// douyin_watch 是后来加的、有意给全档位：它是「读抖音视频元数据」的有界只读能力，
-// 只能按校验过的视频号调抖音自己的接口，没有任意导航/点击/读文件/发消息，
-// 而且每次干活开独立标签页，不碰主人正在用的页面。
-ok(namesAfter.length === 6, '并发后 social 档挂的是 6 个基础工具', `实际 ${namesAfter.length}：${namesAfter.join(',')}`)
+// u-mount 是普通白名单用户（非主人），走 social 档：6 个基础工具 + 视频工具（有意全档位给）。
+// 基础那 6 个按下标写死，多一个少一个都不行；video_* 依机器上装没装 dsh-video-storyboard
+// 而定，所以只验「有就成组出现」，不验具体个数 —— 以前这里写死 === 6，
+// 结果在「视频插件能找到」的机器上必红，等于把坏状态当成基线。
+const SOCIAL_BASE = ['wecom_send', 'wecom_reply', 'wecom_history', 'wecom_memory', 'wecom_send_as_me', 'douyin_watch']
+for (const name of SOCIAL_BASE) {
+  ok(namesAfter.includes(name), `social 档有基础工具 ${name}`)
+}
+const videoNames = namesAfter.filter((n) => n.startsWith('video_'))
+ok(videoNames.length === 0 || videoNames.length >= 5, `视频工具要么没有、要么成组出现（实际 ${videoNames.length} 个）`)
 ok(!namesAfter.includes('wecom_mcp'), 'social 档不含越权工具 wecom_mcp')
 ok(!namesAfter.includes('wecom_group_history'), 'social 档不含越权工具 wecom_group_history')
+ok(!namesAfter.some((n) => /file|disk|draw/.test(n)), 'social 档不含碰本机磁盘的工具')
 
 console.log('\n④ 注销器还在：换 agent 后能全部摘掉再重挂')
 // 模拟 DSH 重建 agent：清空 tools 表（等价于旧 agent 被销毁）

@@ -18,7 +18,10 @@
 //        加密接口不认，得靠 create_time 去会话列表里对齐出真正的 chat_id ——
 //        见 wecom/chatid.js 与下面的 createTimeOf）
 
-import { mediaDecrypt, sniffImageMime, sniffFileExt, imageExt, fitImageToBudget, looksLikeImage, looksLikeVideo } from '../wecom/media.js'
+import {
+  mediaDecrypt, sniffImageMime, sniffFileExt, imageExt, fitImageToBudget,
+  looksLikeImage, looksLikeVideo, toKernelImage, kernelAcceptsImage,
+} from '../wecom/media.js'
 
 /**
  * 剥掉群消息开头的 @机器人名。
@@ -134,6 +137,11 @@ function createTimeOf(body) {
 
 /**
  * 下载并解密图片。失败不丢事件 —— 保留预回复文本，让用户知道是图没取到而不是被忽略。
+ *
+ * ⚠ HEIC/AVIF/BMP 必须先转成内核认的格式（`toKernelImage`），否则会在这条链路
+ * **最后一步**被内核静默拒掉：图片块没了、模型只看到「[图片]」，用户完全不知道
+ * 发生了什么。iPhone 直出原图就是 HEIC，这是最常见的「新用户第一张图就翻车」。
+ *
  * @param {object} raw 回调 body
  * @param {object} message normalizeInbound 的结果（就地改 images / text）
  */
@@ -153,12 +161,28 @@ export async function attachInboundImage(raw, message, { log = () => {} } = {}) 
     const cipher = Buffer.from(await response.arrayBuffer())
     const plain = mediaDecrypt(cipher, aeskey, looksLikeImage)
     if (plain === undefined) { fail(`解密失败 ${cipher.length} 字节`); return }
-    const mimeType = sniffImageMime(plain) ?? 'image/png'
+    const sniffed = sniffImageMime(plain) ?? 'image/png'
+
+    // 先转成内核认的格式，再谈体积 —— 顺序不能反。
+    // 反过来的话小图会走 fitImageToBudget 的「≤1.4MB 原样返回」快路径，
+    // 一张 300KB 的 HEIC 就这么一路绿灯进了内核，然后被拒。
+    const conv = await toKernelImage(plain, sniffed)
+    if (!conv.converted && !kernelAcceptsImage(conv.mimeType)) {
+      // 转不了（多半没装 sharp）：明说，别让用户对着「[图片]」干瞪眼
+      log('warn', `图片格式内核不认也转不了：${conv.reason}`)
+      message.text = `[图片：格式是 ${conv.mimeType}，这台机器没法转成机器人认得的格式（${conv.reason}）]`
+      return
+    }
+
     const msgid = message.msgid || 'image'
-    const fitted = await fitImageToBudget(plain, mimeType)
-    message.images = [{ name: `${msgid}${imageExt(fitted.mimeType)}`, data: new Uint8Array(fitted.data), mimeType: fitted.mimeType }]
+    const fitted = await fitImageToBudget(conv.data, conv.mimeType)
+    const finalMime = kernelAcceptsImage(fitted.mimeType) ? fitted.mimeType : conv.mimeType
+    message.images = [{ name: `${msgid}${imageExt(finalMime)}`, data: new Uint8Array(fitted.data), mimeType: finalMime }]
     message.text = '[图片]'
-    log('info', `入站图片已就绪（${fitted.mimeType}，${fitted.data.length} 字节${fitted.data.length !== plain.length ? `，原图 ${plain.length} 字节已压缩` : ''}）`)
+    const bits = [`${finalMime}`, `${fitted.data.length} 字节`]
+    if (conv.converted) bits.push(`原图 ${sniffed} 已转成 JPEG`)
+    if (fitted.data.length !== conv.data.length) bits.push(`原图 ${conv.data.length} 字节已压缩`)
+    log('info', `入站图片已就绪（${bits.join('，')}）`)
   } catch (error) {
     fail(`处理异常 ${error instanceof Error ? error.message : String(error)}`)
   }

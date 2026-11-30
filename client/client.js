@@ -1468,6 +1468,12 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
       const y = st?.video?.ytdlp
       const yOk = !!y?.ok
       const yColor = yOk ? '#16a34a' : '#b45309'
+      // ffmpeg 和 yt-dlp 是两件事：yt-dlp 决定「链接能不能下」，ffmpeg 决定「下下来能不能拆成画面」。
+      // 缺 ffmpeg 时工具照样注册成功、面板也显示「已接上」，用户发个视频过来却什么都没发生 ——
+      // 以前这里一个字都不显示，用户只能猜。现在缺什么、该放哪，直接写脸上。
+      const f = st?.video?.ffmpegInfo
+      const fOk = f ? !!f.ok : null // null = 还在检查
+      const fColor = fOk === null ? '#94a3b8' : fOk ? '#16a34a' : '#dc2626'
       return h(Card, {
         title: '视频浏览',
         hint: '让机器人能看视频链接：抖音走插件自己的浏览器（不用额外装东西），B 站这类站点靠 yt-dlp，登录决定「清不清楚、会不会被拦」，语音转文字决定「听不听得到台词」。',
@@ -1475,7 +1481,33 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
         // ① 视频站登录
         h(VideoLogin, { toast, bare: true }),
 
-        // ② yt-dlp 安装提示（夹在登录和 ASR 中间）
+        // ② ffmpeg（本地文件/视频消息能不能解析，全靠它）
+        h('div', { style: { borderTop: '1px solid var(--wb-line, #eee)', paddingTop: 12, marginBottom: 16 } },
+          h('div', { className: 'wb-between', style: { marginBottom: 6 } },
+            h('h4', { style: { margin: 0, fontSize: 13, fontWeight: 650 } }, 'ffmpeg（发视频过来要用，必装）'),
+            h('span', { className: 'wb-small', style: { color: fColor } },
+              fOk === null ? '检查中…' : fOk ? '已接入' : (f?.code === 'EACCES' || f?.code === 'EPERM' ? '找得到但读不到' : '没找到'))),
+          h('div', { className: 'wb-dim wb-small' },
+            fOk === null
+              ? '正在检查本机有没有 ffmpeg…'
+              : fOk
+                ? (f?.path ? '当前用的：' + f.path : '已由环境变量指定。')
+                : h('span', null,
+                  '没有 ffmpeg 的话，别人发视频/文件过来会解析失败（不是插件坏了，是缺这个工具）。'
+                  + (f?.hint || '下载 ffmpeg.exe 放到 ~/.dsh/tools 目录下，插件会自动接上。'))),
+          fOk === false && (f?.code === 'EACCES' || f?.code === 'EPERM')
+            ? h('div', { className: 'wb-dim wb-small', style: { marginTop: 4 } },
+              '文件在 ' + (f?.path || '') + '，但插件读不到它（权限或沙箱挡住了）。这不是没装。')
+            : null,
+          fOk && f?.probe
+            ? h('div', { className: 'wb-dim wb-small', style: { marginTop: 4 } }, 'ffprobe：' + f.probe)
+            : null,
+          fOk && !f?.probe
+            ? h('div', { className: 'wb-dim wb-small', style: { marginTop: 4, color: '#b45309' } },
+              '没找到 ffprobe（和 ffmpeg 放同一目录即可），抽帧可能仍失败。')
+            : null),
+
+        // ③ yt-dlp 安装提示（夹在登录和 ASR 中间）
         h('div', { style: { borderTop: '1px solid var(--wb-line, #eee)', paddingTop: 12, marginBottom: 16 } },
           h('div', { className: 'wb-between', style: { marginBottom: 6 } },
             h('h4', { style: { margin: 0, fontSize: 13, fontWeight: 650 } }, 'yt-dlp（B 站等站点要用，抖音不需要）'),
@@ -1490,7 +1522,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
                 + '或给它设一个 DSH_YTDLP_PATH 指向可执行文件；装好后插件会自动接上。')),
           y?.reason ? h('div', { className: 'wb-dim wb-small', style: { marginTop: 4 } }, y.reason) : null),
 
-        // ③ 语音转文字
+        // ④ 语音转文字
         h('div', { style: { borderTop: '1px solid var(--wb-line, #eee)', paddingTop: 12 } },
           h(Asr, { toast, bare: true })))
     }
