@@ -31,42 +31,130 @@ import {
  * 不用猜「@海棠花」是 @了叫海棠花的人 还是 @海棠 + 正文「花」，
  * 它就是后者。于是配置了名字就直接按名字前缀剥，不必要求名字后紧跟分隔符。
  *
+ * `botName` 可以是字符串，也可以是数组（手动配的名 + 从群里学到的名）。为什么要数组：
+ * 企微后台改了名之后，配置里那个名字就过时了，只按它剥会剩一段「@新名字 」进模型；
+ * 面板能手动改，但没人会盯着企微后台改一次、回来再改一次。把学到的名字也一起试，
+ * 就能自动跟上。按长度从长到短试 —— 「海棠花」要排在「海棠」前面，
+ * 否则 @海棠花 会被剥成「花」。
+ *
  * @returns {string} 剥完的文本（可能是空串，表示对方只 @ 了一下没说话）
  */
 export function stripMention(text, botName) {
   const raw = String(text ?? '')
   if (!raw.startsWith('@')) return raw
+  return peelMention(raw, botName).text
+}
 
-  const name = String(botName || '').trim()
+/**
+ * 剥 @ 前缀，并把「我是怎么剥的、剥完可不可信」一起交出来。
+ *
+ * 改名字这件事有个躲不开的窗口：企微后台把机器人改成「海棠花」，配置里还是
+ * 「海棠」，那第一条 `@海棠花 你好` 该剥成什么？
+ *
+ * 分不清只有一种情况：名字后面**没有分隔符**。`@海棠花` 可能是名字叫海棠花，
+ * 也可能是名字叫海棠、正文就一个字「花」；`@海棠你好` 可能是用户删掉了空格
+ * （这一截「海棠你」根本不是名字），也可能名字真叫「海棠你」。
+ *
+ * 但**有分隔符**时不用猜：群聊只有真的 @ 了机器人才会回调（见文件头第 1 条），
+ * 而 @ 前缀是企微客户端按机器人**当前显示名**插进去的，插的时候后面一定跟空格。
+ * 所以「@X<分隔符>」里的 X 就是企微那边的真名 —— 按它剥干净，同时把
+ * 「比配置里的名字多出来的那几个字」交出去（`doubt.eaten`），万一那是用户正文
+ * 的开头，模型自己会补回来。丢字比丢上下文好修：留着半个名字，模型每条都得
+ * 面对一个莫名其妙的开头，而且我们**知道**自己多剥了什么，不说白不说。
+ *
+ * 没分隔符的那一种坚决不多剥 —— 剥多了就是把用户的话吃掉，而且拿不回来。
+ * 这时只做标记（`doubt.eaten = false`），让上层在那一条消息旁边说一句。
+ *
+ * @returns {{ text: string, doubt: { name: string, rest: string, eaten: boolean } | null }}
+ *   doubt = 剥的时候动了哪几个字的线索（没有可担心的就 null）：
+ *     eaten: true  → 已经按更长的名字剥掉了，`rest` 是可能多剥的字，需要还原
+ *     eaten: false → 没敢多剥，`rest` 是可能属于名字的那截，提醒模型别当正文
+ */
+export function peelMention(text, botName) {
+  const raw = String(text ?? '')
+  if (!raw.startsWith('@')) return { text: raw, doubt: null }
 
-  // 1) 配置了名字：按前缀剥。名字后面可能是空格、冒号，也可能直接就是正文。
-  if (name && raw.startsWith('@' + name)) {
-    return raw.slice(1 + name.length).replace(/^[\s\u3000:：,，]+/, '')
-  }
+  const names = (Array.isArray(botName) ? botName : [botName])
+    .map((n) => String(n || '').trim())
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length)
 
-  // 2) 没配名字（或名字过时了）：退到「@ 到第一个分隔符」。
+  // 0) 兜底规则：`@` 到第一个分隔符。
   //    要求至少 2 个字 —— 单个字母/字在当前语境里更可能是正文而不是名字，
   //    剥错了用户的话就少一截，这种损失不可恢复，宁可不剥。
-  const m = /^@([^\s\u3000:：,，]{2,20})[\s\u3000:：,，]*/.exec(raw)
-  if (m) return raw.slice(m[0].length)
-  return raw
+  //    这个规则**不依赖配置里的名字**，所以企微那边改过名也照样能剥。
+  const loose = /^@([^\s\u3000:：,，]{2,20})[\s\u3000:：,，]+/.exec(raw)
+
+  // 1) 有名字：先看名字对不对得上。
+  const hit = names.find((n) => raw.startsWith('@' + n))
+  if (hit) {
+    const headText = raw.slice(1 + hit.length)
+    const text = headText.replace(/^[\s\u3000:：,，]+/, '')
+    // 名字后面跟着分隔符 = 名字到这儿为止，剥完是干净的。
+    if (text !== headText) return { text, doubt: null }
+
+    // 名字后面直接贴上正文了。有两种可能，而且**看起来一模一样**：
+    //   · 名字真的更长（企微后台改成了「海棠花」，配置里还是「海棠」）；
+    //   · 名字没错，正文头一个字正好贴上来了（「@海棠你 好」，或「@海棠花 开了」
+    //     其实说的是「@海棠，花开了」）。
+    //
+    // 为什么最后选了「按长的剥、把多剥的字交出去」：群聊只有真的 @ 了机器人才
+    // 会回调，而 @ 前缀是企微客户端按机器人**当前显示名**插进去的，插的时候后面
+    // 一定跟着分隔符。所以「@X<分隔符>」里的 X 就是企微那边的真名 —— 这不算猜。
+    // 反过来留着半个名字，模型每条都得面对一个莫名其妙的开头，而且我们**知道**
+    // 自己多剥了哪几个字，交出去它就能还原。丢字比丢上下文好修。
+    if (loose) {
+      const rest = raw.slice(loose[0].length)
+      if (loose[1] !== hit && loose[1].startsWith(hit)) {
+        // 多剥掉的这几个字可能不是名字，是用户正文的头。
+        const eaten = loose[1].slice(hit.length)
+        return { text: rest, doubt: { name: hit, rest: eaten, eaten: true } }
+      }
+      return { text: rest, doubt: null }
+    }
+
+    // 兜底也接不上（`@海棠花` 说完名字就没了，或 `@海棠你好` 压根没分隔符）：
+    // 这时候多剥一分就可能吃掉用户的话，宁可少剥，把线索交出去。
+    const doubt = text === headText && text !== '' ? { name: hit, rest: text[0], eaten: false } : null
+    return { text, doubt }
+  }
+
+  // 2) 名字对不上（企微那边改过名了）：就用兜底规则剥干净。
+  if (loose) return { text: raw.slice(loose[0].length), doubt: null }
+  return { text: raw, doubt: null }
 }
 
 /**
  * 从群消息开头抽出「@名字」。只取名字本身，剥前缀交给 stripMention。
+ *
+ * 和 stripMention 的兜底正则**故意不是一个**：剥前缀宁可少剥（剥错用户的话就没了），
+ * 抽名字宁可多抽（抽到「海棠你好」只是这个名字没用上，抽不到就再也学不到）。
+ * 最多吃到遇到空白（含全角空格）为止，不看标点 —— 名字里带标点是常见事，
+ * 「@海棠(机器人) 你好」应该抽成「海棠(机器人)」而不是「海棠」。
+ *
+ * 返回值另外带一个 `rest`：名字后面到底跟着什么。判断「后面还有没有正文」
+ * （也就是「对方是不是只 @ 了一下没说话」）必须靠它 —— 光看名字非空会把
+ * 「@海棠」这种纯 @ 当成学到了一句话。
+ *
  * 要求至少 2 字：单字更可能是正文，抓错会把人名写进人格。
+ *
+ * @returns {{ name: string, rest: string } | null}
  */
-function mentionNameFrom(raw) {
+function mentionOf(raw) {
   const s = String(raw ?? '')
-  if (!s.startsWith('@')) return ''
-  const m = /^@([^\s\u3000:：,，]{2,20})/.exec(s)
-  return m ? m[1] : ''
+  if (!s.startsWith('@')) return null
+  const m = /^@([^\s\u3000]{1,32})([\s\u3000]*)/.exec(s)
+  if (!m) return null
+  const name = m[1].replace(/[\s\u3000]+$/, '')
+  if (name.length < 2) return null
+  return { name, rest: s.slice(m[0].length) }
 }
 
 /**
- * @returns {{ chat, text, images, files, msgid, reqId, mentionName, raw }}
+ * @returns {{ chat, text, images, files, msgid, reqId, mentionName, mentionDoubt, raw }}
  *   chat = { kind:'dm'|'group', chatId, userId, displayName, groupName }
  *   mentionName = 群消息 @ 前缀里的机器人名（供没配名字时自动学习）
+ *   mentionDoubt = 剥 @ 前缀时「可能没剥干净」的线索（见 peelMention），一般 null
  */
 export function normalizeInbound(frame, { botName = '' } = {}) {
   const body = frame.body || {}
@@ -85,10 +173,11 @@ export function normalizeInbound(frame, { botName = '' } = {}) {
 
   const msgtype = String(body.msgtype || '')
   let text = ''
-  // 群 text 消息开头必带 @机器人名（群里只有被 @ 才会回调），抽出来供自动学名字用
+  // 群 text 消息开头必带 @机器人名（群里只有被 @ 才会回调），抽出来供自动学名字用。
+  // 只 @ 不说话（「@海棠」）同样算数：那一样是「别人在企微里这么称呼它」的证据。
   let mentionName = ''
   if (kind === 'group' && msgtype === 'text') {
-    mentionName = mentionNameFrom(body.text?.content)
+    mentionName = mentionOf(body.text?.content)?.name || ''
   }
   if (msgtype === 'text') text = String(body.text?.content ?? '')
   else if (msgtype === 'image') text = '[图片]'
@@ -99,9 +188,11 @@ export function normalizeInbound(frame, { botName = '' } = {}) {
   else text = `[暂不支持的消息类型：${msgtype || 'unknown'}]`
 
   // 只有群聊的 text 会带 @ 前缀（单聊没有 @ 这回事）。剥完空掉说明对方只 @ 了一下。
+  let mentionDoubt = null
   if (kind === 'group' && msgtype === 'text') {
-    const stripped = stripMention(text, botName)
-    text = stripped.trim() === '' && text.trim() !== '' ? '[对方只 @ 了一下，没说话]' : stripped
+    const peeled = peelMention(text, botName)
+    text = peeled.text.trim() === '' && text.trim() !== '' ? '[对方只 @ 了一下，没说话]' : peeled.text
+    mentionDoubt = peeled.doubt
   }
 
   return {
@@ -113,6 +204,7 @@ export function normalizeInbound(frame, { botName = '' } = {}) {
     reqId: frame.headers?.req_id || '',
     msgtype,
     mentionName,
+    mentionDoubt,
     createTime: createTimeOf(body),
     raw: body,
   }

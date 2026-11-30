@@ -971,17 +971,45 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
       // 换人格时提醒去企微后台改名 —— 那边改不了名（企微不开放这个接口）。
       // 不改也不会认知错乱，名字已经不进系统提示了，只是别人 @ 它时看到的还是旧名字。
       const switched = cur && cur.id !== 'default' && (cfg.botName || '').trim() === ''
+      const observed = (cfg.observedBotName || '').trim()
+      const typed = String(draft?.botName ?? cfg.botName ?? '').trim()
       return h('div', { className: 'wb-sect' },
-        h(Card, { title: '人格和企微名字的关系', hint: '' },
+        h(Card, { title: '人格和名牌的关系', hint: '' },
           h('div', { className: 'wb-note' },
-            '这里写它真正是谁 —— 想怎么写名字就怎么写。企微那边的名字只是门牌：别人用那个喊它，它答应；问它是谁，它还是答这里的自己。门牌和住户同时存在不矛盾，不用为了统一而删掉哪一边。')),
-        h(Card, { title: '企微里 @ 它用的名字（门牌）', hint: '留空会自动从群里别人 @ 它的名字学一个，学到的名字只在「默认人格」里当自称用，不会改你写的其他人格。想固定就手动填。' },
+            '这里写它真正是谁 —— 想怎么写名字就怎么写。企微那边的名字只是名牌：别人用那个喊它，它答应；问它是谁，它还是答这里的自己。名牌和本人同时存在不矛盾，不用为了统一而删掉哪一边。')),
+        h(Card, { title: '名牌', hint: '别人在企微里怎么称呼它。留空就只按群里学到的名字走；两边都填了，两个名字都会答应。' },
           h('div', { className: 'wb-grid' },
-            h(Field, { label: '企微里 @ 它用的名字' },
-              h('input', { className: 'wb-input', value: draft?.botName ?? cfg.botName ?? '', placeholder: '留空则自动从群消息 @ 前缀学习', onChange: (e) => setD('botName', e.target.value) }))),
-          !String(draft?.botName ?? cfg.botName ?? '').trim() && cfg.observedBotName
-            ? h('div', { className: 'wb-hint', style: { marginTop: 8 } }, '当前从群里学到的名字：' + cfg.observedBotName)
-            : null),
+            h(Field, { label: '名牌' },
+              h('input', { className: 'wb-input', value: draft?.botName ?? cfg.botName ?? '', placeholder: '比如海棠；留空也能用', onChange: (e) => setD('botName', e.target.value) }))),
+          // 学到名字这件事以前配了名牌就永久关掉，面板上永远是空的。
+          // 现在一律记录，这里就把「企微那边现在到底叫什么」摊给用户看 ——
+          // 名牌是指板，学到的那个是事实，对不上时得让用户知道该改哪边。
+          // 「用这个」是根治那个残留窗口的：点一下名牌就同步过去，以后每条都干净。
+          // 只说让人自己去改，多数人不会动 —— 那这个窗口就一直开着。
+          observed
+            ? h('div', { style: { marginTop: 8 } },
+              h('div', { className: 'wb-row', style: { alignItems: 'center' } },
+                h('span', { className: 'wb-hint', style: { margin: 0 } },
+                  '群里最近 @ 它用的名字是「' + observed + '」。',
+                  typed && typed !== observed
+                    ? ' 跟你上面填的不一样 —— 企微后台改过名的话，以那边为准。'
+                    : '',
+                  !typed ? ' 没填名牌，剥 @ 前缀时就按这个来。' : ''),
+                typed && typed !== observed
+                  ? h(Btn, { sm: true, onClick: () => { setD('botName', observed); toast('名牌改成「' + observed + '」，保存后生效', 'ok') } }, '用这个')
+                  : null),
+              typed && typed !== observed
+                ? h('div', { className: 'wb-dim wb-small', style: { marginTop: 6 } },
+                  '换名字之后群里第一条可能吃掉一个字：企微插 @ 时会在名字后面带个空格，'
+                  + '所以「@' + observed + ' 」我按整段称呼剥掉'
+                  + (String(observed).startsWith(String(typed)) && String(observed).length > String(typed).length
+                    ? '，万一其中「' + String(observed).slice(String(typed).length) + '」是你正文的开头，也一起剥了'
+                    : '')
+                  + '。不过我会在那条消息里告诉模型「这几个字可能属于正文」，它读得出来。'
+                  + '学到了之后，下一条就干净了。')
+                : null)
+            : h('div', { className: 'wb-hint', style: { marginTop: 8 } },
+              '还没在群里见过别人 @ 它，所以学不到名字。在群里 @ 一下它，这里就会显示企微那边的实际叫法。')),
         h(Card, { title: '选人格', hint: '人格就是系统提示词的前半段，决定它是什么脾气、怎么说话。改完下一轮就生效，不用重启。' },
           rows.length
             ? h('div', { className: 'wb-list' }, rows.map((p) => h('div', { key: p.id, className: 'wb-item' },
@@ -1007,7 +1035,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
             h('input', { className: 'wb-input', style: { maxWidth: 200 }, value: copyAs, placeholder: '新名字，比如 bt7274-v2', onChange: (e) => setCopyAs(e.target.value) }),
             h(Btn, { onClick: () => void copyTo(), disabled: busy || !copyAs.trim() }, '另存为一份新人格'))) : null,
         switched ? h('div', { className: 'wb-hint', style: { marginTop: 2 } },
-          '换了人格，记得去企业微信后台把这台机器人的名字也改一下 —— 那边改不了我们就改不了。不改也能用：门牌还是旧的，别人喊旧名字它照样答应，只是和你现在写的人格看起来对不上。') : null)
+          '换了人格，记得去企业微信后台把这台机器人的名字也改一下 —— 那边改不了我们就改不了。不改也能用：名牌还是旧的，别人喊旧名字它照样答应，只是和你现在写的人格看起来对不上。') : null)
     }
 
     // ---------------- 功能 ----------------

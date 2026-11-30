@@ -37,7 +37,9 @@ const SERVICES = [
 ]
 const CONFIG = {
   enabled: true, longTasks: true, setupDone: true, guideDone: true,
-  botName: '海棠', botId: 'aibFAKEAAAAAAAAAAAAAAAAAAAAAAAA',
+  // 故意让「配的名牌」和「群里学到的」不一致：企微后台改过名就是这个状态，
+  // 面板必须把两个名字都摊出来并提示以哪个为准，否则用户看着旧名字不知道改哪边。
+  botName: '海棠', observedBotName: '海棠花', botId: 'aibFAKEAAAAAAAAAAAAAAAAAAAAAAAA',
   accessMode: 'whitelist',
   admins: [{ userid: 'woFAKEAAAA1111BBBB2222CCCC3333', name: '老大', role: 'owner', addedAt: now - 86400e3, quotaTokens: 0, mcp: { msg: true, mail: false, doc: true, todo: false, schedule: false, meeting: false, disk: true, contact: false } }],
   allow: { users: ['woFAKEAAAA1111BBBB2222CCCC3333', 'zhangsan'], groups: ['wrABC123'] },
@@ -208,13 +210,34 @@ async function main() {
     const need = {
       '连接': ['跑起来了吗', '机器人凭据', '会话映射', '按 token 算', '最近动静'],
       '用户': ['管理员列表', '主人私聊长任务档位', '准入模式'],
-      '自我': ['选人格', '新建一份', '记忆库', '企微里 @ 它用的名字（门牌）'],
+      '自我': ['选人格', '新建一份', '记忆库', '名牌'],
     }
     for (const [label, keys] of Object.entries(need)) {
       const f = readFileSync(join(OUT, label + '.html'), 'utf8')
       const miss = keys.filter((k) => !f.includes(k))
       if (miss.length) { console.log('  ❌ 「' + label + '」少了：' + miss.join('、')); bad++ }
       else console.log('  ✅ 「' + label + '」里 ' + keys.length + ' 个区块都在')
+    }
+    // 名牌那格的两种状态都得能被渲染出来。以前配了名字就再也不学，
+    // 这条提示永远是空的 —— 用户没法知道「企微那边现在到底叫什么」。
+    {
+      const f = readFileSync(join(OUT, '自我.html'), 'utf8')
+      const checks = [
+        ['显示群里学到的名字', f.includes('群里最近 @ 它用的名字是「海棠花」')],
+        ['两个名字不一致时提示改哪边', f.includes('跟你上面填的不一样')],
+        ['卡片标题就叫「名牌」', f.includes('<h3 >名牌<')],
+        ['旧文案「门牌」已清除', !f.includes('门牌')],
+        // 「用这个」是把残留窗口关上的那个按钮：光提示用户去改，多数人不会动。
+        ['有不一致时给「用这个」按钮', f.includes('>用这个<')],
+        // 残留那件事必须在面板上讲明，否则用户看到「花 你好」会以为插件有 bug。
+        ['讲明改名后第一条可能吃掉一个字', f.includes('换名字之后群里第一条可能吃掉一个字')],
+        ['讲明是哪种情况下才多剥（名字变长了）', f.includes('也一起剥了')],
+        ['讲明会把多剥的字告诉模型', f.includes('告诉模型')],
+      ]
+      for (const [name, ok] of checks) {
+        if (ok) console.log('  ✅ 名牌：' + name)
+        else { console.log('  ❌ 名牌：' + name); bad++ }
+      }
     }
     // 「最近动静」是只读回看，不是配置项，必须压在最后 ——
     // 放中间的话，想改 bot_id 得先划过 30 条聊天记录。

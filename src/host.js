@@ -594,6 +594,23 @@ export function apply(ctx) {
         const p = saveInboundFile(first, f)
         if (p) promptText += `\n\n[对方发来一个文件，已存到：${p}]`
       }
+      // @ 前缀可能没剥干净（企微后台改了名，配置里的名字还是旧的）。
+      // 只在这条消息上挂一句，不进系统提示 —— 系统提示每轮都带，那是纯噪音；
+      // 而且模型也不可能回头修正。措辞必须留余地：剥完紧跟非分隔符，既可能是
+      // 「名字比我以为的长」，也可能是「输入法敲快了正文直接贴上来」，
+      // 说死了模型就可能把人家的话吃掉，那是不可逆的。
+      const doubt = first.mentionDoubt
+      if (doubt) {
+        promptText += doubt.eaten
+          // 这一种是「按企微插进来的真名剥干净了，但多剥掉几个字」。
+          // 说清楚是哪几个字、怎么放回去 —— 只讲「可能多剥了」它不知道拼在哪。
+          ? `\n\n[系统提示：我把开头那个 @ 称呼整段剥掉了，但其中「${doubt.rest}」也可能是对方正文的开头`
+            + `（我记的名字只有「${doubt.name}」，企微那边可能改了名）。如果这句话接不上，`
+            + `就把「${doubt.rest}」补回到开头再理解。]`
+          : `\n\n[系统提示：这条消息开头那截「${doubt.rest}」可能是对方叫我名字的后半段没剥干净`
+            + `（我记的名字是「${doubt.name}」，企微那边可能已经改了）。如果那截看着像名字的一部分就别当正文；`
+            + '拿不准就按字面理解，不要硬删。]'
+      }
       // 说话人 → 「你记得关于他的事」。
       // 这一小段必须挂在当轮用户消息里，不能进系统提示：系统提示每轮都会追加一份
       // 运行时上下文快照，内容一变就多一份快照，历史会越滚越大（413 就是这么来的）。
@@ -718,7 +735,11 @@ export function apply(ctx) {
   // ---------- 入站主流程 ----------
   async function onInbound(frame) {
     let message
-    try { message = normalizeInbound(frame, { botName: cfg.botName }) } catch (error) {
+    // 剥 @ 前缀要同时试「手动配的名字」和「上次从群里学到的名字」：
+    // 企微后台改了名之后，配的那个就过时了，只按它剥会把「@新名字 」整段留给模型。
+    try {
+      message = normalizeInbound(frame, { botName: [cfg.botName, cfg.observedBotName].filter(Boolean) })
+    } catch (error) {
       log.warn(`入站解析失败：${error.message}`)
       return
     }
@@ -766,14 +787,24 @@ export function apply(ctx) {
       return
     }
 
-    // 自动学名字：群里只有被 @ 才会回调，@ 前缀就是机器人当前的名字。
-    // 只在没手动配 botName 时学，且只写到 observedBotName（不回填门牌 botName，
-    // 否则剥 @ 前缀和规则里的门牌都跟着变，身份分层就塌了）。
-    // 学到的名字只在 default 人格里替换 {{name}}；写盘去重，名字没变就不动。
+    // 自动学名字：群里只有被 @ 才会回调，@ 前缀就是别人在企微里称呼它的名字。
+    // 写进 observedBotName（不回填 botName，否则身份分层就塌了：名牌和本人是两件事）。
+    //
+    // 以前这里有个 `!cfg.botName` 的守卫 —— 本意是「手动配了名字就别自动改」，
+    // 实际效果是**配过一次名字就永久关掉学习**：企微后台改名后插件这边完全不知道，
+    // 面板上「当前从群里学到的名字」永远是空的。现在改成无条件记录观察值：
+    // botName 仍然是「用户拍板的名字」，observedBotName 只是「最近看到的称呼」，
+    // 两者并存，面板各自显示，谁该覆盖谁由人决定。
+    //
+    // 学到的名字只在 default 人格里替换 {{name}}（见 persona/personas.js）；
+    // 写盘去重，名字没变就不动。
     const learned = String(message.mentionName || '').trim()
-    if (learned && !String(cfg.botName || '').trim() && learned !== String(cfg.observedBotName || '').trim()) {
+    const observed = String(cfg.observedBotName || '').trim()
+    if (learned && learned !== observed) {
       cfg = saveConfig({ ...cfg, observedBotName: learned })
-      log.info(`从群消息 @ 前缀学到机器人名字：${learned}`)
+      log.info(observed
+        ? `群里 @ 它的名字变了：${observed} → ${learned}（企微后台改过名的话，面板「名牌」那一格跟着改）`
+        : `从群消息 @ 前缀学到机器人名字：${learned}`)
     }
 
     // 附件：图片所有会话都收；视频所有会话都收；普通文件只收私聊。
