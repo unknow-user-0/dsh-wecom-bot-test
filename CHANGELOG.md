@@ -4,18 +4,29 @@
 
 ### 修复
 
+- **图片和文件一律发不出去，文字却一直好使**。DSH 的 `ToolExecution` 里**没有 `sessionId` 这个字段**，会话 id 在 `exec.agent.session.id` 上；插件里 9 处全写的 `exec?.sessionId`，拿到的一直是 `undefined` —— 于是 `chatOfSession` 查不到会话，所有企微工具都当成「这个会话不是企微来的」。文字好使是因为它走 `req_id`，压根不碰 session。
+  - 测试一直绿是因为测试自己构造 `{ sessionId: 'xxx' }` 喂进去 —— 一个从来没在真机上存在过的形状，50 多个脚本全过，真机全红。现在 `dev/tools-check.mjs` 按**真实宿主形状**喂，并断言「拿到 chat 之后确实走过了身份判断」，以后再这么写测试当天就红。
+  - 新版取法：`exec.agent.session.id` → `exec.agent.id` → 兼容旧写法 `exec.sessionId`，三档都不行就返回 `undefined`（不瞎编一个）。
+- **换算表里记错的值会让图片/文件永远发不出去**。会话 ID 的换算结果落盘之后，一条错记录（测试污染、企业那边会话重建过）就成了「永远错下去」的源头：带着它发必报「非法的 chat_id」，重试路径查到的又是同一个错值，`real === chatId` 直接放弃 —— 人怎么重试都发不出去，唯一出路是有人手动改文件。现在按服务端的判断自愈：**企微说这个 chat_id 不合法，那所有指着它的映射都是错的**，删掉重算（内存和盘上一起清）。
+- **测试会把主人的真机数据写坏**。`chatid.js` 落盘之后，`dev/chatid.mjs` 和 `dev/placeholder-image.mjs` 没有隔离 `DSH_HOME`，跑一次测试就把真机那份 `chatids.json` 覆盖成测试里的假值 —— 表现是主人发图发文件全报「非法的 chat_id」，而现场看起来像权限问题。现在 4 个碰 `chatid.js` 的测试全隔离了。
 - **重启之后从侧栏点开旧会话，发不出东西（「这个会话不是企微来的」）**。会话身份原来只存在内存里、只在收到企微消息那一刻写一次；插件一重载、DSH 一重启就全没了。而工具是挂在 agent 上的，agent 比插件活得久 —— 于是出现「工具还在、会话还在，只有插件不知道它是谁」，模型调什么都被拦。现在身份跟着会话落盘（`sessions.json` 里连显示名一起存），`chatOfSession` 查不到就按会话映射反查、重建、回写缓存；`onSessionEvent` 也不再对「没有在途消息」的会话直接放弃，会认领并**把工具补挂上**（从侧栏恢复的会话以前根本没挂过工具，这比拿不到 chat 更深一层）。
 - **重启后单聊发图/发文件仍可能失败**：会话 ID 的换算结果原来也只存内存，重启后又得靠「这个人刚发过消息」重新锚定 —— 而从侧栏点开的会话根本没有近期消息，永远算不出来。现在换算表落盘（`chatids.json`）。
 - **管理员权限不跟着会话一起过期**：`isAdmin` 现在每次读会话时按当前管理员名单**现场重算**。撤掉某人的管理员之后，缓存里那个 `true` 不会再一直有效到下一条消息（恢复出来的会话更是等不到「下一条」）。
 - **群聊不再被说成「不是企微来的」**：插件重启后打开的群会话，我们知道是哪个群、但认不出是谁在说话。以前一律回「这个会话不是企微来的」（假话，会让人往错方向查），现在明说缺什么、并给出唯一的解法：在这个群里 @ 一下。
 
+### 移除
+
+- **「最近 5 分钟内有企微来信，就把认不出身份的会话当成那条单聊」的兜底**。它想修的问题已经被会话映射反查解决（身份本来就有记录，不该靠猜）。留着它收益是假的、风险是真的：5 分钟内主人发了两条消息、或机器上另开了窗口，猜出来的那个人可能就是错的，而认错的代价是把文件发给了别人，收不回来。**宁可不发，也不猜。** 测试里钉死了这条：陌生会话「即使管理员刚发过消息」也必须拒绝。
+
 ### 内部
 
+- `src/tools/wecom.js`：新增 `sessionIdOf(exec)`，9 处取值统一走它。
+- `src/wecom/chatid.js`：新增 `forgetId()`（按服务端判定清掉指向某个会话 id 的错记录）；`withChatId` 从「两段 try」改成三轮循环（原值 → 换算一次 → 新值也被否就清掉重算）；新增 `hydrateChatIds()`、`rememberId()`、`chatids.json`；`resetChatIdCache` 默认保留盘上的换算表（删掉等于让用户重启后又发不出去）。
 - `src/chat/hub.js`：`saveMap` 失败不再 `try{}catch{}` 静默吞掉（这张表现在同时是唯一真相，写不进去等于重启后全丢），失败返回 `false`；建会话时把 `displayName` / `groupName` 一起存下来（从 title 反解是又一套模糊匹配）；导出 `resolveAgent`。
-- `src/wecom/chatid.js`：新增 `hydrateChatIds()`、`rememberId()`、`chatids.json`；`resetChatIdCache` 默认保留盘上的换算表（删掉等于让用户重启后又发不出去）。
-- `src/host.js`：新增 `recoverChatFromMap()`、`refreshPerm()`、`maybeAdoptSession()`；`chatOfSession` 三条分支都过 `refreshPerm`。
+- `src/host.js`：新增 `recoverChatFromMap()`、`refreshPerm()`、`maybeAdoptSession()`、`sessionMapFast()`（5 秒 TTL，避免会话事件热路径每次同步读盘）；`chatOfSession` 三条分支都过 `refreshPerm`，查不到就是 `null`，不再有第四档兜底。
 - `src/tools/wecom.js`：四处「不是企微来的」统一走 `notWecomYet(chat)`。
-- 新增 `dev/session-recover.mjs`（重启后从侧栏点开仍能发、群里给可操作提示、撤管理员后权限立刻收回、陌生会话照旧拒绝）；`dev/diagnose.mjs` 加数据隔离（`chatid.js` 现在会落盘）。
+- 新增 `dev/session-recover.mjs`（重启后从侧栏点开仍能发、群里给可操作提示、撤管理员后权限立刻收回、陌生会话「即使管理员刚说过话」也照旧拒绝）；`dev/tools-check.mjs` 新增会话 id 取值专组；`dev/diagnose.mjs`、`dev/chatid.mjs`、`dev/placeholder-image.mjs` 加数据隔离。
+
 
 ## 0.2.2（2026-11-30）
 
