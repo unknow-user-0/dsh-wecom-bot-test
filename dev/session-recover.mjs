@@ -169,8 +169,23 @@ const r4 = await host2.tools.get('wecom_reply').execute({ text: '还在吗' }, {
 check(!/不是企微来的/.test(r4.message || ''), '撤掉管理员不影响「这个会话是谁」（权限和身份分开）', JSON.stringify(r4))
 
 // ---- 4. 完全不认识的会话，仍然是「不是企微来的」 ----
+// 而且这里要钉死一件事：**刚有管理员发过消息也不能被认领**。
+//
+// 历史：曾经有过一段「最近 5 分钟内有主人来信，就把认不出身份的会话当成那条单聊」
+// 的兜底。它会让这一步变成「发得出去」—— 看着像功能，实际是拿身份去猜：
+// 5 分钟内主人发了两条、或机器上另开了一个窗口，猜出来的那个人可能就是错的，
+// 而认错的代价是把文件发给了别人。老大定的规矩是宁可不发，也不猜。
 const r5 = await host2.tools.get('wecom_reply').execute({ text: 'hi' }, { agent: { id: 'session-not-ours-0000', session: { id: 'session-not-ours-0000' } } })
-check(r5.ok === false && /不是企微来的/.test(r5.message || ''), '陌生会话照旧拒绝', JSON.stringify(r5))
+check(r5.ok === false && /不是企微来的/.test(r5.message || ''), '陌生会话即使管理员刚说过话也照样拒绝（不按「最近来信」猜身份）', JSON.stringify(r5))
+
+// 反面证据：上面的拒绝发生在「管理员刚刚真的发过消息」之后 —— 先把时间戳钉住，
+// 不然这条断言哪天因为测试顺序变了而失去意义都没人发现。
+const { recentEntries } = await import('../src/core/activity.js')
+const inRows = recentEntries(5, { kind: 'in' })
+check(inRows.length > 0 && Date.now() - Number(inRows[0].at || 0) < 5 * 60_000,
+  '兜底窗口内确实有企微来信（所以上面那条拒绝是真的拒绝了，不是没消息可猜）',
+  `${inRows.length} 条，最近一条 ${Date.now() - Number(inRows[0].at || 0)}ms 前`)
+
 
 // ---- 5. 映射写坏了要出声（以前是 try{}catch{} 静默）----
 {

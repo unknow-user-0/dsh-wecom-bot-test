@@ -957,34 +957,16 @@ export function apply(ctx) {
       if (!recovered.unsupportedGroup) sessionChat.set(sid, recovered)
       return refreshPerm(recovered)
     }
-    // 最后一道兜底：会话映射也对不上。
-    // 典型场景是从网页端 / 本地直接开的会话 —— 它和企微那条会话不是同一个
-    // sessionId，但从企微过来的消息明明刚刚才发生过（流水里有 in 记录）。
-    // 只认「5 分钟内真的有过企微来信、而且那个人是管理员」的单聊：
-    // 认错了就是把东西发给了别人，所以窗口必须短、身份必须是主人、群聊一律不猜。
-    const fallback = chatFromRecentInbound()
-    if (fallback) {
-      log.info(`会话 ${String(sid || '').slice(-8)} 既不在内存也不在映射里，按最近一次企微来信兜底成单聊：${fallback.userId}`)
-      return refreshPerm(fallback)
-    }
-    return null
-  }
-
-  const INBOUND_FALLBACK_MS = 5 * 60_000
-  function chatFromRecentInbound() {
-    let rows = []
-    try { rows = recentEntries(20, { kind: 'in' }) || [] } catch { return null }
-    const now = Date.now()
-    for (const r of rows) {
-      if (!r || !r.chatId) continue
-      if (now - Number(r.at || 0) > INBOUND_FALLBACK_MS) break
-      // 单聊回调解出来的 chatId 就是明文 userid；不一样的说明是群，不兜底。
-      if (String(r.chatId) !== String(r.userId || '')) continue
-      const userId = String(r.userId)
-      if (!cfg.admins.some((a) => a.userid === userId)) continue
-      const name = String(r.name || '') || userId
-      return { kind: 'dm', chatId: userId, userId, displayName: name, name, recovered: true, isAdmin: true }
-    }
+    // 认不出来就是不认。
+    //
+    // 这里曾经有一段「按最近 5 分钟内进来的企微来信兜底」：只要 5 分钟内有主人
+    // 给机器人发过消息，就把任何认不出身份的会话当成那条单聊。已经删掉了，因为
+    // 它换来的收益是假的、风险是真的：
+    //   - 收益：它想修的「从侧栏点开历史会话发不出图」已经被上面那条落盘映射
+    //     反查解决了，这才是正路（身份本来就有记录，不该靠猜）。
+    //   - 风险：5 分钟内主人发了两条消息、或机器上同时有别的窗口在看，猜出来的
+    //     那个人可能是错的 —— 认错的代价是把文件发给了别人，收不回来。
+    // 宁可回一句「这个会话不是企微来的」，也不要赌一个可能是别人的身份。
     return null
   }
 
