@@ -37,13 +37,24 @@ function loadMap() {
   } catch {}
   return { chats: {} }
 }
+// 写盘失败必须出声。
+//
+// 这张表已经不只是一份「缓存」了 —— 它现在同时是**唯一真相**：插件重启后，
+// 从侧栏点开的历史会话就靠它反推出「这个会话对应哪个企微人/群」。
+// 它写不进去的话，用户看到的是「配好了、重启之后就发不出东西了」，
+// 而日志里一个字都没有 —— 这种静默失败最难查。
+let mapWarn = () => {}
 function saveMap(m) {
   try {
     if (!existsSync(DATA_DIR)) mkdirSync(DATA_DIR, { recursive: true })
     const tmp = MAP_FILE + '.tmp'
     writeFileSync(tmp, JSON.stringify(m, null, 2), 'utf8')
     renameSync(tmp, MAP_FILE)
-  } catch {}
+    return true
+  } catch (error) {
+    mapWarn(`会话映射写不进 ${MAP_FILE}（${error.message}）—— 重启后会认不出这些会话是谁，工具会拦住不发。`)
+    return false
+  }
 }
 
 /** 会话标题：企业微信 · 张三私聊 / 企业微信 · 太子群 */
@@ -57,6 +68,7 @@ export function titleFor(chat, cfg) {
 export function createHub({ ctx, log, getConfig }) {
   const dsh = ctx
   let controllerCached = null
+  mapWarn = (text) => log.warn(text)
 
   function controller() {
     if (controllerCached) return controllerCached
@@ -136,6 +148,10 @@ export function createHub({ ctx, log, getConfig }) {
     m.chats[key] = {
       sessionId: sid, preset, level, createdAt: Date.now(),
       title: titleFor(chat, cfg), userId: chat.userId || '', groupId: chat.kind === 'group' ? chat.chatId : '',
+      // 名字单独存一份：重启后要靠它把 chat 重建出来（title 里混着「企业微信 · 」前缀和
+      // 「（管理员）」「私聊」这些后缀，从标题反解是又一套模糊匹配 —— 这几天栽的坑够多了）。
+      displayName: chat.displayName || '',
+      groupName: chat.groupName || '',
     }
     saveMap(m)
     log.info(`为 ${key} 新建 DSH 会话 ${sid.slice(-8)}（${preset}）`)
@@ -267,6 +283,7 @@ export function createHub({ ctx, log, getConfig }) {
     presetFor,
     ensureWorkspace,
     forgetSessions,
+    resolveAgent,
     workspaceDir: () => workspaceDirOf(getConfig()),
     sessionMap: () => loadMap().chats,
   }

@@ -12,8 +12,18 @@
 import { mkdtempSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createPlaceholder } from '../src/chat/placeholder.js'
-import { noteInbound, resetChatIdCache } from '../src/wecom/chatid.js'
+
+// 数据目录隔离，必须在任何插件模块被 import 之前设置。
+// 为什么这里非隔离不可：chatid.js 现在会把「明文 userid → 真实会话 id」的换算落盘到
+// <DSH_HOME>/plugins-data/wecom-bot/chatids.json，而本测试喂的是假会话 id（real-chat）。
+// 不隔离的话，跑一次测试就会把假值写进真机那份表里 —— 2026-12-01 就是这么把主人的
+// 「JiYou → 真会话 id」覆盖成 real-chat 的，表现是发图片发文件全部报「非法的 chat_id」，
+// 而人还以为是权限问题。
+// ESM 的 import 会被提升，所以先设环境变量，再用 dynamic import 加载插件。
+process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'wecom-phimg-'))
+
+const { createPlaceholder } = await import('../src/chat/placeholder.js')
+const { noteInbound, resetChatIdCache } = await import('../src/wecom/chatid.js')
 
 const problems = []
 const check = (ok, name, extra = '') => {

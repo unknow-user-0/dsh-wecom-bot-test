@@ -26,6 +26,44 @@ import { isOwner } from '../core/config.js'
  * @param {Function} d.recentMessages (chatId, limit) => rows
  * @param {Function} d.log
  */
+/**
+ * 会话恢复不出来时的提示。
+ *
+ * 为什么要分两种：群聊和「压根不是企微会话」是两回事。
+ * 前者我们知道它是哪个群、只是缺「发消息的是谁」这一环，用户做一件事就能自己解决；
+ * 后者是真的无从下手。把两者都说成「不是企微来的」等于告诉用户「我也不知道」，
+ * 而他明明就是从这个会话里发的话。
+ */
+function notWecomYet(chat) {
+  if (chat && chat.unsupportedGroup) {
+    return '这个群我只知道是哪个群、但认不出是谁在跟我说话（插件重启过，群消息要靠 @ 才知道发送者）。'
+      + '在这个群里 @ 我一下，这一条就能发出去了。'
+  }
+  return '这个会话不是企微来的，发不出去。'
+}
+
+/**
+ * 从工具执行上下文里取会话 id。
+ *
+ * 为什么单独抽一个函数（2026-12-01 真机上花了很久才找对的）：
+ *   这里原本全部写的是 `exec?.sessionId` —— 而 DSH 的 ToolExecution 里**没有 sessionId 这个字段**。
+ *   它的形状是 { name, arguments, agent?, ... }，会话 id 在 `exec.agent.session.id` 上
+ *   （@deepseek-ai/dsh-tools 的 contracts.ts：`readonly agent?: Agent`；
+ *    @deepseek-ai/dsh-agent 的 Agent 只有 `id` 和 `session`，并且构造时强制 `agent.id === agent.session.id`）。
+ *
+ *   所以那 9 处一直在拿 undefined：chatOfSession(undefined) 既查不到内存、也反查不到映射，
+ *   最后全部掉进「不是企微来的」那条拦截 —— 而文字一直好使，是因为它走 req_id，压根不碰 session。
+ *   这个 bug 在测试里看不出来：测试是自己构造 exec 传进去的，传什么它就拿什么。
+ *
+ * 取值顺序按「宿主明确给的」到「兼容旧写法」，最后留一个 sessionId 是为了自家测试和别的宿主实现。
+ */
+export function sessionIdOf(exec) {
+  if (!exec || typeof exec !== 'object') return undefined
+  const fromAgent = exec.agent?.session?.id ?? exec.agent?.id
+  if (fromAgent) return fromAgent
+  return exec.sessionId
+}
+
 export function buildTools(d) {
   const { getConfig, getClient, mcpFor, memory, chatOfSession, recentMessages } = d  // 长连接客户端是连上之后才有的，工具得惰性取，不能在建工具时就绑死
   const client = new Proxy({}, {
@@ -51,8 +89,8 @@ export function buildTools(d) {
     properties: { text: str('要发出去的内容（markdown）') },
     required: ['text'],
     execute: async ({ text }, exec) => {
-      const chat = chatOfSession?.(exec?.sessionId)
-      if (!chat) return { ok: false, message: '这个会话不是企微来的，发不出去。' }
+      const chat = chatOfSession?.(sessionIdOf(exec))
+      if (!chat || chat.unsupportedGroup) return { ok: false, message: notWecomYet(chat) }
       await client.sendText(chat.chatId, chat.kind === 'group' ? 2 : 1, text)
       d.activity?.({ kind: 'out', chatId: chat.chatId, text })
       return { ok: true, message: '已发出。' }
@@ -107,14 +145,14 @@ export function buildTools(d) {
     },
     required: ['to', 'text'],
     execute: async ({ to, kind, text }, exec) => {
-      const chat = chatOfSession?.(exec?.sessionId)
-      if (!chat) return { ok: false, message: '这个会话不是企微来源。' }
+      const chat = chatOfSession?.(sessionIdOf(exec))
+      if (!chat || chat.unsupportedGroup) return { ok: false, message: notWecomYet(chat) }
       if (!chat.isAdmin) return { ok: false, message: '只有管理员能用这个。' }
       // 没有开关了：能不能以真人身份发，只看「是不是管理员」+ 下面那道口令。
       // 多管理员场景下，每个管理员用自己的 MCP 凭据（mcpFor 收到 userId 会取他配的那套）。
       // 闸门：管理员这一轮必须真的说过「用我的身份 / 以我的名义」。
       // 不做二次确认（老大定的），但这句暗号必须在原话里出现过。
-      const said = String(d.lastText?.(exec?.sessionId) || '')
+      const said = String(d.lastText?.(sessionIdOf(exec)) || '')
       if (!/用我的身份|以我的名义|用我的号|以我的身份/.test(said)) {
         return { ok: false, message: '这条要用管理员本人身份发，得管理员亲口说「用我的身份发……」。先问一句。' }
       }
@@ -144,8 +182,8 @@ export function buildTools(d) {
     ].join('\n'),
     properties: { limit: int('要几条，默认 20，最多 100') },
     execute: async ({ limit }, exec) => {
-      const chat = chatOfSession?.(exec?.sessionId)
-      if (!chat) return { ok: false, message: '这个会话不是企微来的。' }
+      const chat = chatOfSession?.(sessionIdOf(exec))
+      if (!chat || chat.unsupportedGroup) return { ok: false, message: notWecomYet(chat) }
       const rows = recentMessages?.(chat.chatId, Math.min(100, Number(limit) || 20)) || []
       if (!rows.length) return { ok: true, message: '这个会话还没有记录。' }
       return { ok: true, message: rows.map((r) => `${r.from}（${r.at}）：${r.text}`).join('\n') }
@@ -173,13 +211,13 @@ export function buildTools(d) {
     execute: async ({ chat_id, minutes, limit }, exec) => {
       // 第二道闸：查任意会话历史是主人的排障特权，群成员绝不给；
       // 挂载层的 adminOnly 过滤若被改坏，这里兜底。
-      const caller = chatOfSession?.(exec?.sessionId) || {}
+      const caller = chatOfSession?.(sessionIdOf(exec)) || {}
       if (!isOwner(getConfig(), caller.userId)) {
         return { ok: false, message: '查其它会话的历史只有主人能用。' }
       }
       const mc = await mcpFor?.('msg')
       if (!mc) return { ok: false, message: '没配 MCP 的 msg 服务，读不了群历史。让管理员在设置里填。' }
-      const chat = chatOfSession?.(exec?.sessionId)
+      const chat = chatOfSession?.(sessionIdOf(exec))
       const target = String(chat_id || chat?.chatId || '')
       if (!target) return { ok: false, message: '不知道查哪个会话。' }
 
@@ -252,7 +290,7 @@ export function buildTools(d) {
     required: ['action'],
     execute: async (args, exec) => {
       if (!cfg().features.memory) return { ok: false, message: '记忆功能关着。' }
-      const chat = chatOfSession?.(exec?.sessionId)
+      const chat = chatOfSession?.(sessionIdOf(exec))
       const action = String(args.action || 'recall')
 
       if (action === 'remember') {
@@ -318,8 +356,8 @@ export function buildTools(d) {
     },
     required: ['path'],
     execute: async ({ path, to_group }, exec) => {
-      const chat = chatOfSession?.(exec?.sessionId)
-      if (!chat) return { ok: false, message: '这个会话不是企微来的。' }
+      const chat = chatOfSession?.(sessionIdOf(exec))
+      if (!chat || chat.unsupportedGroup) return { ok: false, message: notWecomYet(chat) }
       const c = cfg()
       const allowed = c.features.sendFileToUser === 'all'
         || (c.features.sendFileToUser === 'admin' && chat.isAdmin)
@@ -399,7 +437,7 @@ export function buildTools(d) {
     },
     required: ['action', 'service'],
     execute: async ({ action, service, tool, args }, exec) => {
-      const chat = chatOfSession?.(exec?.sessionId) || {}
+      const chat = chatOfSession?.(sessionIdOf(exec)) || {}
       // 第二道闸：即使将来挂载层的过滤被改动，这里也只认主人。
       // 群成员若仍能调到本工具，直接拒绝——绝不能借用主人的 MCP 凭据。
       if (!isOwner(getConfig(), chat.userId)) {

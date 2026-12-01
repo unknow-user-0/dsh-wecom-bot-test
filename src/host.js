@@ -28,7 +28,7 @@ import { checkQuota, addUsage, tickMinute, usageSnapshot, resetUsage, estimateTo
 import { createWecomClient, WecomApiError, WecomUncertainError } from './wecom/client.js'
 import { createMcpClient, MCP_SERVICES, validateMcpUrl, probeService } from './wecom/mcp.js'
 import { diagnoseChatId } from './wecom/diagnose.js'
-import { noteInbound } from './wecom/chatid.js'
+import { noteInbound, hydrateChatIds } from './wecom/chatid.js'
 import { createHub, WORKSPACE_TITLE } from './chat/hub.js'
 import { checkAccess, autoRegister, deniedReply, userInAllow, groupInAllow } from './chat/access.js'
 import * as pending from './chat/pending.js'
@@ -100,6 +100,9 @@ export function apply(ctx) {
 
   // ---------- 会话中枢 ----------
   const hub = createHub({ ctx, log: logger.child('hub'), getConfig })
+  // 单聊会话 ID 的换算结果要装回内存 —— 换算靠「这个人最近给我发过消息」，
+  // 重启之后这个前提就没了；不载入落盘的那份，从侧栏点开历史会话发图发文件会一律算不出来。
+  hydrateChatIds({ log: logger.child('chatid') })
   /** sessionId → chat（工具里靠它找会话） */
   const sessionChat = new Map()
   /** sessionId → 这一轮的回复状态 */
@@ -326,7 +329,14 @@ export function apply(ctx) {
     const sid = session?.id
     if (!sid) return
     const st = turnState.get(sid)
-    if (!st) return
+    if (!st) {
+      // 不是企微消息触发的回合 —— 但从侧栏点开的历史企微会话也会走到这里。
+      // 插件重载过的话，那个 agent 上根本没有我们的工具；就算有，sessionChat 也空了。
+      // 这里补一次「认出它 + 把工具挂上」：认出之后 toolsFor 才能算出正确的档位
+      // （owner 才给文件/微盘），否则挂上去的会是一套 social 的残缺工具集。
+      maybeAdoptSession(sid)
+      return
+    }
 
     if (event.type === 'assistant/message') {
       const d = event.data || {}
@@ -845,11 +855,135 @@ export function apply(ctx) {
 
   // ---------- 工具挂载 ----------
   const toolDisposers = new Map()
+
+  /**
+   * 从 sessions.json 里反查一个会话属于哪个企微对象。
+   *
+   * 为什么需要（2026-12-01 老大真机上踩的）：
+   *   sessionChat 是纯内存的，只在「收到企微消息」时写入一次（handleBatch 里）。
+   *   插件重载 / DSH 重启之后这张表就是空的 —— 但从侧栏点开历史会话，
+   *   工具还挂在 agent 上（agent 是宿主管的，比插件活得久），于是工具不认识
+   *   这个会话是谁，一律回「这个会话不是企微来的，发不出去」。
+   *   「工具还在、会话还在，只有插件不知道它是谁」——这才是真身。
+   *
+   * 权威数据源是 hub 的 sessions.json：建会话时就写了 {sessionId, userId, groupId,
+   * level, title, displayName, groupName}，key 里带 kind。不需要第二份真相。
+   *
+   * 三条边界：
+   *   1. 只恢复单聊。群聊的 chat 里还带着「发消息的是谁」（chat.userId），而 sessions.json
+   *      只存了群 ID 和最后说过话的人 —— 拿它当群消息的 userId 会让 isAdmin 判错，
+   *      而 isAdmin 直接决定「能不能以主人身份发消息」。群聊那条路宁可让用户 @ 一下。
+   *   2. isAdmin 一律现场用配置重算，不用存的。管理员名单改过之后，旧值就是错的。
+   *   3. 恢复出来打 info —— 恢复成功是一件该留下痕迹的事（它意味着一份权限被重建了）。
+   */
+  // 会话映射的短缓存。
+  // 认领要走会话事件热路径（每一步、每个事件都会来一次），而 sessionMap() 每次都真的
+  // 去读一遍 sessions.json —— 一条消息能触发几十次事件，等于几十次同步读盘。
+  // 5 秒的新鲜度足够：新会话是由消息本身建的（那条路直接写 sessionChat，不走反查）。
+  let mapCache = null
+  let mapCacheAt = 0
+  const MAP_TTL_MS = 5000
+  function sessionMapFast() {
+    const now = Date.now()
+    if (mapCache && now - mapCacheAt < MAP_TTL_MS) return mapCache
+    try { mapCache = hub.sessionMap() || {} } catch { mapCache = {} }
+    mapCacheAt = now
+    return mapCache
+  }
+
+  function recoverChatFromMap(sid) {
+    let chats = null
+    try { chats = sessionMapFast() } catch { return null }
+    const id = String(sid || '')
+    if (!id) return null
+    for (const [key, entry] of Object.entries(chats || {})) {
+      if (!entry || String(entry.sessionId || '') !== id) continue
+      let kind, chatId
+      const m = /^wecom:(dm|group):(.+)$/.exec(key)
+      if (m) {
+        kind = m[1]
+        chatId = m[2]
+      } else if (entry.groupId) {
+        kind = 'group'
+        chatId = String(entry.groupId)
+      } else if (entry.userId) {
+        kind = 'dm'
+        chatId = String(entry.userId)
+      } else {
+        continue
+      }
+      if (kind === 'group') {
+        // 群聊不恢复（见上第 1 条）。返回一个「可识别但不可发」的标记，
+        // 让工具能回一句有用的话，而不是含糊的「不是企微来的」。
+        return { kind: 'group', chatId, userId: '', name: entry.groupName || '', displayName: '',
+          groupName: entry.groupName || '', recovered: true, unsupportedGroup: true }
+      }
+      const userId = String(entry.userId || '')
+      if (!userId) continue
+      const displayName = String(entry.displayName || '')
+        || String(entry.title || '').replace(/^企业微信\s*·\s*/, '').replace(/(（管理员）|私聊)$/, '')
+        || userId
+      const chat = { kind: 'dm', chatId, userId, displayName, name: displayName }
+      chat.isAdmin = cfg.admins.some((a) => a.userid === userId)
+      log.info(`会话 ${id.slice(-8)} 不在内存里，按会话映射恢复成单聊：${userId}（管理员：${chat.isAdmin ? '是' : '否'}）`)
+      return chat
+    }
+    return null
+  }
+
+  /**
+   * 权限永远现场算，不信任缓存。
+   *
+   * isAdmin 直接决定「能不能以主人身份调企微原生能力」，而 admin 名单是活的：
+   * 撤掉一个管理员之后，如果这个会话还留着上一次算出来的 true，他就还是主人 ——
+   * 直到他再发一条消息才会刷新。恢复出来的会话更是完全没有「下一次消息」。
+   * 一次 includes 的成本可以忽略，所以每次取 chat 都重算一遍。
+   */
+  function refreshPerm(chat) {
+    if (!chat || !chat.userId) return chat
+    chat.isAdmin = cfg.admins.some((a) => a.userid === chat.userId)
+    return chat
+  }
+
   function chatOfSession(sid) {
     const direct = sessionChat.get(sid)
-    if (direct) return direct
+    if (direct) return refreshPerm(direct)
     for (const [k, chat] of sessionChat) {
-      if (k.endsWith(String(sid).slice(-12))) return chat
+      if (k.endsWith(String(sid).slice(-12))) return refreshPerm(chat)
+    }
+    // 内存里没有 → 按落盘的会话映射恢复，并回写缓存（下次就不用再查盘）
+    const recovered = recoverChatFromMap(sid)
+    if (recovered) {
+      if (!recovered.unsupportedGroup) sessionChat.set(sid, recovered)
+      return refreshPerm(recovered)
+    }
+    // 最后一道兜底：会话映射也对不上。
+    // 典型场景是从网页端 / 本地直接开的会话 —— 它和企微那条会话不是同一个
+    // sessionId，但从企微过来的消息明明刚刚才发生过（流水里有 in 记录）。
+    // 只认「5 分钟内真的有过企微来信、而且那个人是管理员」的单聊：
+    // 认错了就是把东西发给了别人，所以窗口必须短、身份必须是主人、群聊一律不猜。
+    const fallback = chatFromRecentInbound()
+    if (fallback) {
+      log.info(`会话 ${String(sid || '').slice(-8)} 既不在内存也不在映射里，按最近一次企微来信兜底成单聊：${fallback.userId}`)
+      return refreshPerm(fallback)
+    }
+    return null
+  }
+
+  const INBOUND_FALLBACK_MS = 5 * 60_000
+  function chatFromRecentInbound() {
+    let rows = []
+    try { rows = recentEntries(20, { kind: 'in' }) || [] } catch { return null }
+    const now = Date.now()
+    for (const r of rows) {
+      if (!r || !r.chatId) continue
+      if (now - Number(r.at || 0) > INBOUND_FALLBACK_MS) break
+      // 单聊回调解出来的 chatId 就是明文 userid；不一样的说明是群，不兜底。
+      if (String(r.chatId) !== String(r.userId || '')) continue
+      const userId = String(r.userId)
+      if (!cfg.admins.some((a) => a.userid === userId)) continue
+      const name = String(r.name || '') || userId
+      return { kind: 'dm', chatId: userId, userId, displayName: name, name, recovered: true, isAdmin: true }
     }
     return null
   }
@@ -1016,6 +1150,43 @@ export function apply(ctx) {
     // 队列跑空了就把这条链摘掉，不然会话越来越多会一直攒着
     next.then(() => { if (mountChain.get(sid) === next) mountChain.delete(sid) })
     return next
+  }
+
+  /**
+   * 「认领会话」：一个不属于任何在途企微消息的会话，可能其实是我们的老会话。
+   *
+   * 场景（2026-12-01 老大真机上踩的）：重启 DSH 之后从侧栏点开「企业微信 · 张三」，
+   * 接着聊。turnState 里没有它（因为没有在途消息），onSessionEvent 原来在这里直接
+   * return，于是这个回合跑起来时 agent 上一件我们的工具都没有 —— 模型想发文件都
+   * 没有那个工具可调，更别提 sessionChat 早就空了。
+   *
+   * 认领条件必须严：sessions.json 里有这条记录，且宿主还能把 agent 拿到。
+   * 认领之后照常挂工具，跟刚从企微来一条消息时一模一样（同一套 toolsFor）。
+   *
+   * 每会话只认一次（adopted 表），失败也不反复重试 —— 这段跑在事件热路径上，
+   * 每次事件都去 resolveAgent 会让聊天气泡卡顿。
+   */
+  const adopted = new Set()
+  const adoptTried = new Set()
+  function maybeAdoptSession(sid) {
+    const id = String(sid || '')
+    if (!id || adopted.has(id) || adoptTried.has(id)) return
+    const chat = recoverChatFromMap(id)
+    if (!chat) return                 // 不是我们的会话，什么都不做
+    if (chat.unsupportedGroup) {
+      // 群聊认不出来「谁在说话」，挂着也没用，但要让用户知道该怎么办
+      adoptTried.add(id)
+      log.info(`会话 ${id.slice(-8)} 是群聊 ${chat.chatId}，但认不出是谁在说话 —— 等群里 @ 一条`)
+      return
+    }
+    adoptTried.add(id)
+    sessionChat.set(id, chat)
+    fireAndForget((async () => {
+      const agent = await hub.resolveAgent(id)
+      await mountTools(agent, chat, hub.levelFor(cfg, chat), id)
+      adopted.add(id)
+      log.info(`从侧栏点开的会话 ${id.slice(-8)} 已认领：${chat.kind} ${chat.userId}（工具已补挂）`)
+    })(), '认领会话并补挂工具', log, 'debug')
   }
 
   // ---------- 面板接口 ----------

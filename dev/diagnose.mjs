@@ -5,8 +5,17 @@
 // 比如明明是 chat_id 形态问题，却告诉他「换张图」。所以这里的断言
 // 主要在钉住各种情况分别给出什么结论，而不是跑通就算。
 
-import { diagnoseChatId, isEncryptedId, maskId } from '../src/wecom/diagnose.js'
-import { resetChatIdCache, noteInbound } from '../src/wecom/chatid.js'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+// chatid.js 现在会落盘记「换算过的会话 ID」（重启后靠它不用重新算），
+// 那条链路会 import core/config.js，加载时就把 DATA_DIR 定成真实的家目录。
+// 测试不隔离的话，跑一遍就会在真机上留下一个 chatids.json —— 先切到临时目录再导。
+process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'wecom-diagnose-'))
+
+const { diagnoseChatId, isEncryptedId, maskId } = await import('../src/wecom/diagnose.js')
+const { resetChatIdCache, noteInbound } = await import('../src/wecom/chatid.js')
 
 /** 把毫秒转成企微那种「YYYY-MM-DD HH:mm:ss」本地时间 */
 function stamp(ms) {

@@ -32,12 +32,115 @@
 //   3. 算不出来就如实报错，不猜、不改用别的会话发。
 
 import { asLog } from '../core/safe.js'
+import { DATA_DIR } from '../core/config.js'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
+import { join } from 'node:path'
 
 /**
- * 明文 userid → 真实 chat_id。
- * 一个进程内记住就够了：这个值在企业里是稳定的，一次失败重试的代价远小于落盘复杂度。
+ * 明文 userid → 真实 chat_id。一个进程内记住就够了。
  */
 const cache = new Map()
+
+/**
+ * 换算成功也要落盘 —— 这是 2026-12-01 补的，真机上踩到过。
+ *
+ * 为什么内存不够：换算靠的是「这个人最近 10 分钟内给我发过消息」。
+ * 重启插件之后这个前提就不成立了 —— 从侧栏点开一个历史会话接着聊，
+ * 压根没有新消息，时间锚定永远算不出来，图和文件照样发不出去。
+ * 而「这个人的会话 ID 是什么」在企业里是稳定的，没有理由每次都靠猜的算一遍。
+ *
+ * 落盘之后：只要历史上成功换算过一次，重启以后也能直接发；
+ * 算不出来的情况只剩「从来没成功发过」的第一次。
+ */
+const MAP_FILE = join(DATA_DIR, 'chatids.json')
+
+function loadIds() {
+  try {
+    if (!existsSync(MAP_FILE)) return {}
+    const raw = JSON.parse(readFileSync(MAP_FILE, 'utf8'))
+    const chats = raw && typeof raw.chats === 'object' && raw.chats ? raw.chats : {}
+    const out = {}
+    for (const [k, v] of Object.entries(chats)) if (typeof v === 'string' && v) out[k] = v
+    return out
+  } catch {
+    // 文件坏了就当没有 —— 但下面写的时候会重新建。不抛，这里是「读缓存」路径。
+    return {}
+  }
+}
+
+// 写盘失败只在第一次出声：换算是一次性动作，报错会重复；而且报错的
+// 直接后果（重启后又要重新算一次）不影响当下这次发送。
+let saveWarned = false
+let idWarn = () => {}
+function saveIds(ids) {
+  try {
+    if (!existsSync(DATA_DIR)) mkdirSync(DATA_DIR, { recursive: true })
+    const tmp = MAP_FILE + '.tmp'
+    writeFileSync(tmp, JSON.stringify({ chats: ids }, null, 2), 'utf8')
+    renameSync(tmp, MAP_FILE)
+  } catch (error) {
+    if (!saveWarned) {
+      saveWarned = true
+      idWarn(`会话 ID 换算表写不进 ${MAP_FILE}（${error.message}）—— 不影响这次发送，但重启后要重新算一遍。`)
+    }
+  }
+}
+
+function rememberId(plain, real) {
+  if (!plain || !real) return
+  cache.set(plain, real)
+  const ids = loadIds()
+  if (ids[plain] === real) return
+  ids[plain] = real
+  saveIds(ids)
+}
+
+/**
+ * 忘掉「指向某个会话 id」的所有换算记录。
+ *
+ * 为什么需要（2026-12-01 真机踩的）：换算表会落盘，可一旦某个值是错的
+ * （测试污染、企业那边会话重建过），它就成了「永远错下去」的源头 ——
+ * 带着它发必报「非法的 chat_id」，而重试路径查到的又正是这条错记录，
+ * real === chatId 直接放弃，于是人怎么试都发不出去，只能等谁手动改文件。
+ *
+ * 判断依据来自服务端：企微亲口说这个 chat_id 不合法，那所有指着它的映射都是错的。
+ * 删掉之后下一次能重新锚定，自己就长回来了。
+ */
+function forgetById(real) {
+  const key = String(real || '')
+  if (!key) return 0
+  let n = 0
+  for (const [plain, value] of cache) {
+    if (value === key) {
+      cache.delete(plain)
+      n += 1
+    }
+  }
+  const ids = loadIds()
+  let disk = 0
+  for (const [plain, value] of Object.entries(ids)) {
+    if (value === key) {
+      delete ids[plain]
+      disk += 1
+    }
+  }
+  if (disk) saveIds(ids)
+  return n + disk
+}
+
+/** 插件启动时把落盘的换算结果装进内存（host 的 apply 里调一次） */
+export function hydrateChatIds({ log: logRaw } = {}) {
+  idWarn = (text) => asLog(logRaw)('warn', text)
+  const ids = loadIds()
+  let n = 0
+  for (const [k, v] of Object.entries(ids)) {
+    if (!k || !v || k === v) continue
+    cache.set(k, v)
+    n++
+  }
+  if (n) asLog(logRaw)('info', `载入了 ${n} 条会话 ID 换算记录（重启后不用重新算）`)
+  return n
+}
 
 /**
  * 明文 userid → 最近一次「他给我发消息」的时间。
@@ -77,9 +180,12 @@ const SKEW_LOCAL_MS = 5000
  * 排查功能需要后者 —— 它要拿那条记录去复算一次，把 seen 一起清了就等于
  * 先把证据擦了再验尸，永远算出「不知道他什么时候说过话」。
  */
-export function resetChatIdCache({ keepSeen = false } = {}) {
+export function resetChatIdCache({ keepSeen = false, keepDisk = true } = {}) {
   cache.clear()
   if (!keepSeen) seen.clear()
+  // 默认不删盘：这张表现在是「换算结果」的长期记忆，清掉它等于让用户重启后又发不出去。
+  // 只有明确要重来一遍（测试、排查「换算错了」）才传 keepDisk: false。
+  if (!keepDisk) saveIds({})
 }
 
 /**
@@ -228,7 +334,7 @@ export async function lookupChatId(plain, { mcpFor, log: logRaw, at } = {}) {
     // 算出来就是它自己，说明这个企业本来就没问题 —— 不值得记，也不值得多说什么
     return real
   }
-  cache.set(key, real)
+  rememberId(key, real)
   return real
 }
 
@@ -250,23 +356,31 @@ export async function withChatId(run, { chatId, mcpFor, log: logRaw, what = '发
   // 否则「换算之后到底发给了谁」在日志里查不出来（2026-11-28 珊瑚那台就是这么卡住的）。
   // 用回执对象而不是改返回值：五个调用点都指望 run() 的原始返回，动它等于全改。
   const note = trace && typeof trace === 'object' ? trace : null
-  try {
-    const r = await run(chatId)
-    if (note) {
-      note.chatId = chatId
-      note.swapped = false
+  // 最多三轮：原值 → 换算一次 → 换算出来的值也被否时清掉重算一次。
+  // 第三轮不是「多试一次」，是自愈 —— 表里那条错值不清掉，下一轮还会查回同一个错值。
+  let used = chatId
+  let last = null
+  for (let round = 0; round < 3; round += 1) {
+    try {
+      const r = await run(used)
+      if (note) {
+        note.chatId = used
+        note.swapped = used !== chatId
+      }
+      return r
+    } catch (error) {
+      if (!isInvalidChatId(error)) throw error
+      last = error
+      // 服务端亲口说这个 chat_id 不合法 —— 所有指着它的换算记录都是错的，先清掉。
+      // 不清就是「永远查回同一个错值、又一次 real === chatId 直接放弃」，
+      // 人怎么试都发不出去，只能手动改文件（2026-12-01 真机就是这么卡死的）。
+      const n = forgetById(used)
+      if (n) log('warn', `${what}：企微不认会话 ${used}，已清掉 ${n} 条记错的换算记录（下次重新算）。`)
+      const real = await lookupChatId(chatId, { mcpFor, log: logRaw })
+      if (!real || real === used) throw error
+      log('info', `${what}：这个企业的单聊会话 ID 和 userid 不是一个值，已按时间锚定算成 ${real} 重试。`)
+      used = real
     }
-    return r
-  } catch (error) {
-    if (!isInvalidChatId(error)) throw error
-    const real = await lookupChatId(chatId, { mcpFor, log: logRaw })
-    if (!real || real === chatId) throw error
-    log('info', `${what}：这个企业的单聊会话 ID 和 userid 不是一个值，已按时间锚定算成 ${real} 重试。`)
-    const r = await run(real)
-    if (note) {
-      note.chatId = real
-      note.swapped = true
-    }
-    return r
   }
+  throw last
 }

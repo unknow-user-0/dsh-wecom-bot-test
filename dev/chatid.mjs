@@ -30,6 +30,16 @@ function ok(cond, name, extra = '') {
   else { fail += 1; console.log(`❌ ${name}${extra ? ' → ' + extra : ''}`) }
 }
 
+// 数据目录隔离，必须在任何插件模块被 import 之前设置。
+// 为什么非隔离不可：chatid.js 会把「明文 userid → 真实会话 id」的换算落盘到
+// <DSH_HOME>/plugins-data/wecom-bot/chatids.json。本测试里换算出来的值是假的
+// （'real-chat'），不隔离就会把主人的真机换算表覆盖成假值 —— 2026-12-01 就是这么
+// 让发图片、发文件全报「非法的 chat_id」的，而现场看起来像权限问题。
+// ESM 的 import 会被提升，所以先设环境变量，再 dynamic import。
+process.env.DSH_HOME = (await import('node:fs')).mkdtempSync(
+  (await import('node:path')).join((await import('node:os')).tmpdir(), 'wecom-chatid-'),
+)
+
 const { isInvalidChatId, lookupChatId, withChatId, resetChatIdCache, noteInbound, inboundAtOf, anchorChatId } = await import('../src/wecom/chatid.js')
 
 const silent = () => {}
@@ -437,6 +447,151 @@ const SEC = 1000
   ok(!/line\([^)]*改走被动回复/.test(text), '输出文案里不再推荐「改走被动回复发图」那条已被证伪的路')
   ok(!/line\([^)]*直接传 userid 一般能过/.test(text), '输出文案里不再给出「直接传 userid 一般能过」这种没验证的结论')
   ok(/只读|不发送/.test(text), '脚本自己写明是只读的')
+}
+
+// ────────────────────────────────────────────────────────────
+// ⑨ 换算结果要落盘（2026-12-01 加的）
+//
+// 真机症状：重启插件后从侧栏点开历史会话，图和文件发不出去。
+// 原因：换算靠「这个人最近 10 分钟内给我发过消息」，重启后这个前提没了，
+// 从侧栏进压根没有新消息，锚定永远算不出来。
+// 但「这个人的会话 ID 是什么」在企业里是稳定的 —— 成功过一次就该记住。
+// ────────────────────────────────────────────────────────────
+{
+  const { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync, mkdirSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+
+  // 单独起一个进程跑，才能拿到「新 DSH_HOME 下重新 import」的干净状态
+  const home = mkdtempSync(join(tmpdir(), 'wecom-chatid-disk-'))
+  const script = join(home, 'probe.mjs')
+  const src = join(import.meta.dirname, '..', 'src', 'wecom', 'chatid.js')
+  writeFileSync(script, `
+    process.env.DSH_HOME = ${JSON.stringify(home)}
+    const { lookupChatId, hydrateChatIds, resetChatIdCache } = await import(${JSON.stringify('file://' + src)})
+    const out = {}
+    const SEC = 1000
+    const stamp = (ms) => {
+      const d = new Date(ms)
+      const p = (n) => String(n).padStart(2, '0')
+      return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds())
+    }
+    const NOW = Date.now()
+    const mcpFor = async () => ({
+      call: async () => ({ sessions: [
+        { chat_id: 'chatX', chat_name: '阿巴阿巴', chat_type: 'single', last_msg_time: stamp(NOW - 2000) },
+      ] }),
+    })
+    out.first = await lookupChatId('JiYou', { at: NOW, mcpFor, log: () => {} })
+    resetChatIdCache({ keepSeen: true })   // 只清内存，盘上那份还在
+    out.fromDisk = await lookupChatId('JiYou', { mcpFor, log: () => {} })  // 不给 at、不给 seen → 只能靠盘
+    resetChatIdCache({ keepSeen: true })
+    out.reloaded = hydrateChatIds({ log: () => {} })
+    out.afterHydrate = await lookupChatId('JiYou', { mcpFor, log: () => {} })
+    console.log(JSON.stringify(out))
+  `, 'utf8')
+
+  const { execFileSync } = await import('node:child_process')
+  let out = {}
+  try {
+    const text = execFileSync(process.execPath, [script], { encoding: 'utf8', cwd: home })
+    out = JSON.parse(text.trim().split('\n').pop())
+  } catch (error) {
+    out = { error: String(error.message) }
+  }
+
+  ok(out.first === 'chatX', '换算成功一次', JSON.stringify(out))
+  ok(out.fromDisk === 'chatX', '清掉内存后靠盘上那份还能换算（重启后的真实场景）', JSON.stringify(out))
+  ok(out.reloaded === 1, 'hydrateChatIds 载入了 1 条', JSON.stringify(out))
+  ok(out.afterHydrate === 'chatX', '载入之后直接命中', JSON.stringify(out))
+
+  const file = join(home, 'plugins-data', 'wecom-bot', 'chatids.json')
+  ok(existsSync(file), '换算表落在 plugins-data/wecom-bot/chatids.json')
+  let saved = {}
+  try { saved = JSON.parse(readFileSync(file, 'utf8')) } catch {}
+  ok(saved?.chats?.JiYou === 'chatX', '存的是 { chats: { 明文: 真实 id } }', JSON.stringify(saved))
+  rmSync(home, { recursive: true, force: true })
+}
+
+// ────────────────────────────────────────────────────────────
+// ⑩ 记错的换算要能自己长回来（2026-12-01 真机卡死的那个）
+//
+// 现场：换算表里被写进了「JiYou → real-chat」这种假值（测试污染）。
+// 之后每次发图都带着它 → 企微报「非法的 chat_id」→ 进重试路径 →
+// lookupChatId 从表里查回同一个假值 → real === chatId 直接放弃。
+// 于是人怎么重试都发不出去，日志里只有「非法的 chat_id」，
+// 唯一的出路是有人手动去改 chatids.json —— 这不叫能自愈。
+//
+// 这里的规矩：**服务端说这个 id 不合法，那所有指着它的映射都是错的**，
+// 删掉，让下一次重新锚定。表是缓存，不是圣旨。
+// ────────────────────────────────────────────────────────────
+{
+  const { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+
+  const home = mkdtempSync(join(tmpdir(), 'wecom-chatid-heal-'))
+  const script = join(home, 'probe.mjs')
+  const src = join(import.meta.dirname, '..', 'src', 'wecom', 'chatid.js')
+  writeFileSync(script, `
+    process.env.DSH_HOME = ${JSON.stringify(home)}
+    const { withChatId } = await import(${JSON.stringify('file://' + src)})
+    const bad = (id) => Object.assign(new Error("非法的 'chat_id'"), { code: 40073 })
+    const SEC = 1000
+    const stamp = (ms) => {
+      const d = new Date(ms)
+      const p = (n) => String(n).padStart(2, '0')
+      return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds())
+    }
+    const NOW = Date.now()
+    const mcpFor = async () => ({
+      call: async () => ({ sessions: [
+        { chat_id: 'right-chat', chat_name: '阿巴阿巴', chat_type: 'single', last_msg_time: stamp(NOW - 2000) },
+      ] }),
+    })
+    const out = { tried: [] }
+    // 第一次：表里还没有坏值，正常换算并成功
+    out.tried.push(await withChatId(async (id) => {
+      if (id !== 'right-chat') throw bad(id)
+      return 'ok1'
+    }, { chatId: 'JiYou', mcpFor, log: () => {} }))
+
+    // 现在把盘上的值弄坏，模拟「表被污染了」，再发一次 —— 必须能自己救回来
+    const { existsSync, writeFileSync: w, mkdirSync: mk } = await import('node:fs')
+    const { join: j } = await import('node:path')
+    const dir = j(process.env.DSH_HOME, 'plugins-data', 'wecom-bot')
+    if (!existsSync(dir)) mk(dir, { recursive: true })
+    w(j(dir, 'chatids.json'), JSON.stringify({ chats: { JiYou: 'broken-chat' } }))
+
+    const { hydrateChatIds, resetChatIdCache } = await import(${JSON.stringify('file://' + src)})
+    resetChatIdCache({ keepSeen: true })
+    hydrateChatIds({ log: () => {} })   // 重新载入那张被污染的表
+    try {
+      out.tried.push(await withChatId(async (id) => {
+        if (id !== 'right-chat') throw bad(id)
+        return 'ok2'
+      }, { chatId: 'JiYou', mcpFor, log: () => {} }))
+    } catch (error) {
+      out.error = error.message
+    }
+    const raw = JSON.parse((await import('node:fs')).readFileSync(j(dir, 'chatids.json'), 'utf8'))
+    out.afterHeal = raw.chats?.JiYou || ''
+    console.log(JSON.stringify(out))
+  `, 'utf8')
+
+  const { execFileSync } = await import('node:child_process')
+  let out = {}
+  try {
+    const text = execFileSync(process.execPath, [script], { encoding: 'utf8', cwd: home })
+    out = JSON.parse(text.trim().split('\n').pop())
+  } catch (error) {
+    out = { error: String(error.message) }
+  }
+
+  ok(out.tried?.[0] === 'ok1', '第一次正常换算并发出去', JSON.stringify(out))
+  ok(out.tried?.[1] === 'ok2', '表里存着错值时，仍能自己救回来发出去（不是一直错到有人手动改文件）', JSON.stringify(out))
+  ok(out.afterHeal === 'right-chat', '坏值已被换成算出来的真值（自愈后写回盘）', JSON.stringify(out))
+  rmSync(home, { recursive: true, force: true })
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败`)
