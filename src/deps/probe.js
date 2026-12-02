@@ -133,7 +133,7 @@ function probeSibling(binPath, winName, posixName) {
  *
  * @param {{asr?: object, manualDirs?: {ffmpeg?:string, ytdlp?:string}, boot?: {ffmpeg?:string, ytdlp?:string}}} o
  */
-export function depsSnapshot({ asr, manualDirs = {}, boot = {}, env = process.env } = {}) {
+export function depsSnapshot({ manualDirs = {}, boot = {}, env = process.env } = {}) {
   const ffmpeg = probeFfmpegDeps({
     extraDirs: manualDirs.ffmpeg ? [manualDirs.ffmpeg] : [],
     bootPath: boot.ffmpeg || '',
@@ -144,7 +144,6 @@ export function depsSnapshot({ asr, manualDirs = {}, boot = {}, env = process.en
     bootPath: boot.ytdlp || '',
     env,
   })
-  const asrState = asr?.state || 'missing'
   return {
     ffmpeg: {
       ...ffmpeg,
@@ -156,24 +155,18 @@ export function depsSnapshot({ asr, manualDirs = {}, boot = {}, env = process.en
       canDownload: true,
       hint: 'B 站这类站点的链接要用它下载；抖音走插件自己的浏览器，不需要它。',
     },
-    asr: {
-      id: 'asr',
-      name: '语音转文字（ASR）',
-      ok: asrState === 'ok',
-      // ASR 不是「装没装」，是「连不连得上」：down = 配了但没起来
-      state: asrState,
-      code: asrState === 'ok' ? 'OK' : (asrState === 'down' ? 'DOWN' : 'ENOENT'),
-      path: asr?.baseUrl || '',
-      model: asr?.model || '',
-      message: asr?.message || '',
-      managed: Boolean(asr?.managed),
-      hostService: Boolean(asr?.hostService),
-      // 它能被「启动」而不用「安装」，所以下载按钮对它是关的
-      canDownload: false,
-      hint: '看视频时听台词要用它。没配也能看，只是听不见声音。',
-    },
+    // 语音转文字**不在这里**。
+    //
+    // 它原来占一行，但那一行给不出东西：没有输入框（地址/模型/Key 都得填）、
+    // 没有本机发现、也没有「怎么装」之外的任何操作 —— 真正能干活的完整界面
+    // 一直在「功能」页。同一个东西两页都有、其中一页是个残废，用户点哪页算数？
+    // 现在归到功能页一处：状态、输入框、发现、一键装、启动都在那儿。
+    //
+    // 判断依据是「这一页回答的是『这台机器上有没有这个程序』」，而 ASR 是**服务**
+    // 不是程序：它可能连着云端、可能是宿主自带的、可能装在别的机器上。
+    // 硬塞进「依赖」这一栏，等于把「连接状态」当「安装状态」展示。
   }
 }
 
-/** 哪些依赖可以一键下载（ASR 是服务不是文件，不在其中） */
+/** 哪些依赖可以一键下载（ASR 走 /asr/install，不在这条路上） */
 export const DOWNLOADABLE = ['ffmpeg', 'ytdlp']

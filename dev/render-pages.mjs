@@ -138,12 +138,27 @@ const ROUTES = {
     { id: 'siliconflow', name: '云端 SiliconFlow', detail: '要 API Key，语音会发给第三方。' },
     { id: 'host', name: '宿主自带', detail: '装了语音服务的话插件直接用。' },
   ] },
+  // 语音服务：装上/没装两种状态都要能画出来。这里给「还没装、四档模型都没下」，
+  // 也就是用户第一次点进功能页看到的样子。
+  '/asr/install/status': { ok: true,
+    models: [
+      { id: 'tiny', name: 'tiny（74 MB）', detail: '最快，适合随便听听', bytes: 77691713, state: 'missing', percent: 0, haveBytes: 0 },
+      { id: 'base', name: 'base（141 MB）', detail: '快，日常够用', bytes: 147951465, state: 'missing', percent: 0, haveBytes: 0 },
+      { id: 'small', name: 'small（465 MB）', detail: '准确和速度比较平衡（推荐）', bytes: 487601967, state: 'missing', percent: 0, haveBytes: 0 },
+      { id: 'large-v3-turbo', name: 'large-v3-turbo（1.5 GB）', detail: '最准，慢', bytes: 1624555275, state: 'missing', percent: 0, haveBytes: 0 },
+    ],
+    binary: { path: 'C:\\Users\\Haha\\.dsh\\tools\\whisper\\whisper-server.exe', installed: false },
+    targetDir: 'C:\\Users\\Haha\\.dsh\\tools\\whisper',
+    modelDir: 'C:\\Users\\Haha\\.dsh\\tools\\whisper-models',
+    port: 8081,
+    job: null },
   // 依赖页：故意给「ffmpeg 没装、yt-dlp 装了但换了位置」—— 一个走安装引导，
   // 一个走「要重启才生效」的分支，两条文案都得被渲染到。
+  // 这里没有 asr 一栏：语音服务不是外部程序，DepsSection 里单独给它一张卡（见 client.js 的 h(Asr)），
+  // 不混进这几行「程序在不在」的表格里。
   '/deps': { ok: true, deps: {
     ffmpeg: { id: 'ffmpeg', name: 'ffmpeg', ok: false, path: '', code: 'ENOENT', checked: 6, probe: '', needRestart: false, canDownload: true, hint: '视频抽帧需要它。' },
     ytdlp: { id: 'ytdlp', name: 'yt-dlp', ok: true, path: 'D:\\tools\\yt-dlp.exe', code: 'OK', checked: 4, needRestart: true, canDownload: true, hint: '下 B 站这类链接要用它。' },
-    asr: { id: 'asr', name: '语音转文字（ASR）', ok: false, state: 'missing', code: 'ENOENT', path: '', model: '', message: '还没配', managed: false, hostService: false, canDownload: false, hint: '看视频听台词要用它。' },
     sources: { ffmpeg: [{ id: 'btbn-gh', label: 'BtbN（走 gh-proxy 加速）', host: 'gh-proxy.com', custom: false }], ytdlp: [{ id: 'gh-proxy', label: 'GitHub（走 gh-proxy 加速）', host: 'gh-proxy.com', custom: false }] },
     destDir: 'C:\\Users\\Haha\\.dsh\\tools',
     lastCheckAt: now - 60e3,
@@ -597,23 +612,50 @@ async function main() {
     const must = [
       ['默认不会播放', '动图在手机企微里默认不播的提示'],
       ['动图 51 帧', '选完图「真发出去长什么样」的预告'],
-      ['视频浏览', '登录/ASR 合并后的一个项'],
+      ['视频浏览', '登录 + 状态合成的一个项'],
       ['现在的状态', '视频能力的一行状态（不再贴安装说明）'],
-      ['语音转文字（ASR）', '合并项里的 ASR 小节'],
+      ['「依赖」页里的语音服务', '台词那条能力指路到依赖页'],
     ]
     for (const [needle, what] of must) {
       if (!f.includes(needle)) { console.log(`  ❌ 功能页缺了：${what}（找不到「${needle}」）`); bad++ }
       else console.log(`  ✅ 功能页有：${what}`)
     }
-    // ffmpeg / yt-dlp 的安装卡已经搬去「依赖」页，功能页不该再出现它们
-    for (const [needle, what] of [['yt-dlp（B 站等站点要用', 'yt-dlp 安装卡'], ['ffmpeg（发视频过来要用', 'ffmpeg 安装卡']]) {
+    // ffmpeg / yt-dlp / 语音服务都不在功能页：这三样全是「装什么、配什么」，
+    // 归「依赖」页管。功能页只留「开了会怎么样」。
+    for (const [needle, what] of [['yt-dlp（B 站等站点要用', 'yt-dlp 安装卡'], ['ffmpeg（发视频过来要用', 'ffmpeg 安装卡'], ['不想自己装', '语音服务安装区块'], ['语音转文字（ASR）', '语音服务那一小节']]) {
       if (f.includes(needle)) { console.log(`  ❌ 功能页还留着：${what}（应该已经搬去依赖页）`); bad++ }
       else console.log(`  ✅ 功能页已搬走：${what}`)
     }
-    // 顺序：登录 → 状态 → ASR
-    const iLogin = f.indexOf('视频站登录'), iState = f.indexOf('现在的状态'), iAsr = f.indexOf('语音转文字（ASR）')
-    if (!(iLogin >= 0 && iLogin < iState && iState < iAsr)) { console.log('  ❌ 视频浏览顺序不对（应为 登录 → 状态 → ASR）'); bad++ }
-    else console.log('  ✅ 视频浏览顺序：登录 → 状态 → ASR')
+    // 顺序：登录 → 状态（ASR 已经不在这里了，只需要这两块的前后关系）
+    const iLogin = f.indexOf('视频站登录'), iState = f.indexOf('现在的状态')
+    if (!(iLogin >= 0 && iState >= 0 && iLogin < iState)) { console.log('  ❌ 视频浏览顺序不对（应为 登录 → 状态）'); bad++ }
+    else console.log('  ✅ 视频浏览顺序：登录 → 状态')
+  }
+
+  // 语音服务的一键安装：四档模型、能不能下、进度都在「依赖」页这一块（不是功能页）。
+  // 这里守三件事 ——
+  //   ①四档必须都列出来（少一档等于没得选，用户只能下 1.5G 那个）；
+  //   ②顺序必须按体积从小到大（用户是照着「多久下完」挑的，乱序会选错）；
+  //   ③「已下载」「下了一半」这两种状态得画得出来，不然看不出该不该重下。
+  {
+    const f = readFileSync(join(OUT, '依赖.html'), 'utf8')
+    const must = [
+      ['不想自己装', '一键安装区块的标题'],
+      ['tiny（74 MB）', '四档里的 tiny'],
+      ['base（141 MB）', '四档里的 base'],
+      ['small（465 MB）', '四档里的 small'],
+      ['large-v3-turbo（1.5 GB）', '四档里的 large-v3-turbo'],
+      ['装这个', '安装按钮'],
+      ['whisper.cpp', '说明里点了要下什么'],
+    ]
+    for (const [needle, what] of must) {
+      if (!f.includes(needle)) { console.log(`  ❌ 依赖页缺了：${what}（找不到「${needle}」）`); bad++ }
+      else console.log(`  ✅ 依赖页有：${what}`)
+    }
+    const order = ['tiny（74 MB）', 'base（141 MB）', 'small（465 MB）', 'large-v3-turbo（1.5 GB）'].map((n) => f.indexOf(n))
+    if (order.some((i) => i < 0) || order.join() !== [...order].sort((a, b) => a - b).join()) {
+      console.log('  ❌ 四档模型不是按体积从小到大排的'); bad++
+    } else console.log('  ✅ 四档模型按体积从小到大排（好让人按等待时间挑）')
   }
 
   // 「本地文件」卡：三档 + 目录表 + 「这个目录不在了」的红字。
@@ -639,13 +681,13 @@ async function main() {
     }
   }
 
-  // 「依赖」页：三样必须都在，每样都要有三个按钮，标题不许再带括号解释。
+  // 「依赖」页：两样外部程序必须都在，每样都要有三个按钮，标题不许再带括号解释。
+  // 语音服务不在这一页了 —— 它是服务不是文件（安装入口在功能页）。
   {
     const d = readFileSync(join(OUT, '依赖.html'), 'utf8')
     const must = [
       ['ffmpeg', '一条 ffmpeg'],
       ['yt-dlp', '一条 yt-dlp'],
-      ['语音转文字（ASR）', '一条 ASR'],
       ['重新检测', '重新检测按钮'],
       ['手动连接', '手动连接按钮'],
       ['下载', '下载按钮'],
@@ -659,11 +701,14 @@ async function main() {
       if (d.includes(needle)) { console.log(`  ❌ 依赖页标题还带解释：${what}`); bad++ }
       else console.log(`  ✅ 依赖页标题干净：${what} 已删掉`)
     }
-    // ASR 是服务不是文件，不能给它下载按钮 —— 老大定的是「只做检测/手填/安装说明」
-    const asrCard = d.slice(d.indexOf('语音转文字（ASR）'))
-    const cut = asrCard.indexOf('ffmpeg') >= 0 ? asrCard.slice(0, asrCard.indexOf('ffmpeg')) : asrCard
-    if (cut.includes('下载中') || cut.includes('>下载<')) { console.log('  ❌ ASR 那条不该有下载按钮'); bad++ }
-    else console.log('  ✅ ASR 那条没有下载按钮（它是服务不是文件）')
+    // 语音服务不是外部程序，不占上面那几行 —— 但它是「依赖」页的一部分，
+    // 而且必须是完整的那块（输入框 + 本机发现 + 一键装），不是原先那行只有状态字的。
+    if (!d.includes('语音转文字（ASR）')) { console.log('  ❌ 依赖页没有语音服务那一块'); bad++ }
+    else console.log('  ✅ 依赖页有语音服务那一块（完整界面，不是一行状态）')
+    for (const [needle, what] of [['服务地址', 'ASR 的服务地址输入框'], ['装这个', 'ASR 一键装按钮'], ['不想自己装', 'ASR 一键装区块标题']]) {
+      if (!d.includes(needle)) { console.log(`  ❌ 依赖页语音服务缺了：${what}（找不到「${needle}」）`); bad++ }
+      else console.log(`  ✅ 依赖页语音服务有：${what}`)
+    }
   }
 
   // 引导向导：依赖这一屏是这次新加的，最容易出两种错 ——
@@ -744,14 +789,14 @@ async function main() {
         bad++
       } else {
         const must = [
-          ['还差三样外部程序', '说明「要去装东西」的提示'],
-          ['ffmpeg', '依赖三行里的 ffmpeg'],
-          ['yt-dlp', '依赖三行里的 yt-dlp'],
+          ['还差外部程序', '说明「要去装东西」的提示'],
+          ['ffmpeg', '依赖两行里的 ffmpeg'],
+          ['yt-dlp', '依赖两行里的 yt-dlp'],
           ['下载', '下载按钮'],
         ]
         const miss = must.filter(([n]) => !html3.includes(n))
         if (miss.length) { console.log('  ❌ 向导依赖步少了：' + miss.map(([, w]) => w).join('、')); bad++ }
-        else console.log('  ✅ 向导第 4 步 · 装依赖 渲染出三样依赖 + 说明')
+        else console.log('  ✅ 向导第 4 步 · 装依赖 渲染出两样依赖 + 说明')
         // 只看向导自己那棵树：底下「连接」页本来就有 wb-page，
         // 拿整页 html 判会把它的壳算到向导头上。
         const wiz = toHtml(scope())

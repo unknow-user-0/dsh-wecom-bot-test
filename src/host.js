@@ -1104,7 +1104,6 @@ export function apply(ctx) {
   /** 重算依赖状态。探测本身很便宜（几个 stat），不需要缓存过期策略 */
   function depsNow() {
     depsCache = depsSnapshot({
-      asr: asrLast,
       manualDirs: cfg.deps?.manualDirs || {},
       boot: { ffmpeg: ffmpegInfo?.path || '', ytdlp: ytdlpInfo?.path || '' },
     })
@@ -1468,6 +1467,23 @@ export function apply(ctx) {
     return asr.useDiscovered(body.script, body.baseUrl)
   })
   route('/asr/hint', () => asr.installHint())
+
+  // 一键安装。跟 /deps/download 一样立刻返回、后台跑 —— 模型最大 1.5 GB，
+  // 同步等的话面板要转圈十几分钟，中途也没法显示进度。
+  route('/asr/install', async (req) => {
+    const body = await readBody(req)
+    const modelId = String(body.model || '')
+    const force = Boolean(body.force)
+    // 先把「能不能开始」判掉，再 fireAndForget：装不了的时候要立刻回错误，
+    // 不能先返回 ok 再在后台默默失败。
+    const pre = asr.installStatus()
+    if (pre.job && !pre.job.done) return { ok: false, message: '已经有一个在装了，等它完成' }
+    fireAndForget(asr.install({ modelId, force }), '语音服务一键安装', log, 'debug')
+    return { ok: true, started: true }
+  })
+  route('/asr/install/status', () => ({ ok: true, ...asr.installStatus() }))
+  route('/asr/install/cancel', () => asr.cancelInstall())
+  route('/asr/install/clear', () => asr.clearInstall())
 
   // ---------- 依赖（ffmpeg / yt-dlp / 语音服务）----------
   // 这一页要能回答三个问题：装没装、在哪儿、没装怎么办。

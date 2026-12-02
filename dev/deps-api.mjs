@@ -42,7 +42,7 @@ try {
   console.log('\n二、/deps 返回的东西面板都吃得到')
   const d = (await api('/deps')).deps
   check(Boolean(d), '有 deps 字段')
-  for (const k of ['ffmpeg', 'ytdlp', 'asr']) {
+  for (const k of ['ffmpeg', 'ytdlp']) {
     const row = d?.[k]
     check(Boolean(row), `${k} 有自己的一条`)
     check(typeof row?.ok === 'boolean', `${k}.ok 是布尔（面板用它上色）`, String(row?.ok))
@@ -51,8 +51,8 @@ try {
     check(typeof row?.canDownload === 'boolean', `${k}.canDownload 是布尔（决定给不给下载按钮）`, String(row?.canDownload))
   }
   check(d?.ffmpeg?.canDownload === true && d?.ytdlp?.canDownload === true, 'ffmpeg / yt-dlp 能下载')
-  check(d?.asr?.canDownload === false, 'ASR 不能下载（它是服务不是文件）')
-  check(typeof d?.asr?.state === 'string', 'ASR 有 state（区分「没配」和「配了没起来」）', d?.asr?.state)
+  // 语音服务不在依赖页了：它是服务不是文件，装法在功能页那头（/asr/install）。
+  check(d?.asr === undefined, '依赖里没有 asr 一栏（搬到功能页了）')
   check(Array.isArray(d?.sources?.ffmpeg) && d.sources.ffmpeg.length > 0, 'ffmpeg 的源清单非空')
   check(Array.isArray(d?.sources?.ytdlp) && d.sources.ytdlp.length > 0, 'yt-dlp 的源清单非空')
   check(typeof d?.sources?.ffmpeg?.[0]?.host === 'string', '源带了 host（面板要展示「从哪下」）', d?.sources?.ffmpeg?.[0]?.host)
@@ -62,7 +62,6 @@ try {
   // 三个依赖名必须跟老大定的叫法一致
   check(d?.ffmpeg?.name === 'ffmpeg', 'ffmpeg 的名字就是 ffmpeg（不许带括号解释）', d?.ffmpeg?.name)
   check(d?.ytdlp?.name === 'yt-dlp', 'yt-dlp 的名字就是 yt-dlp', d?.ytdlp?.name)
-  check(d?.asr?.name === '语音转文字（ASR）', 'ASR 保持原名', d?.asr?.name)
 
   // ---------- 三、重新检测 ----------
   console.log('\n三、重新检测')

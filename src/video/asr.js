@@ -15,6 +15,13 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from 'no
 import { join, dirname, basename } from 'node:path'
 import { homedir } from 'node:os'
 import { spawn, execFileSync } from 'node:child_process'
+import {
+  ASR_MODELS,
+  WHISPER_PKG,
+  asrModelState,
+  downloadAsrModel,
+  downloadWhisperServer,
+} from '../deps/download.js'
 /** 本机服务不需要 key（与上游 isLoopback 同一套判据） */
 export function isLoopback(baseUrl) {
   try {
@@ -869,9 +876,8 @@ export function createAsr({ log, getHostService, getExtraDirs }) {
         {
           id: 'whisper',
           name: 'whisper.cpp（推荐，全离线）',
-          detail: '下载 whisper.cpp 的 Windows 版，把 ggml 模型（large-v3-turbo 效果最好）放同一目录，'
-            + '用它的 whisper-server 起一个 OpenAI 兼容端点（默认 8081）。注意模型路径不能含中文，'
-            + '否则进程会静默起不来。',
+          detail: '点上面的「一键装好」就行 —— 会把 whisper-server 和模型都下下来、'
+            + '自动写好启动配置，不用手动放文件。全离线，语音不出本机。',
         },
         {
           id: 'siliconflow',
@@ -888,5 +894,174 @@ export function createAsr({ log, getHostService, getExtraDirs }) {
     }
   }
 
-  return { status, save, start, restart, useDiscovered, installHint, configFile }
+  // ---------- 一键安装 ----------
+  //
+  // 「下载」和「写配置」分成两步，但**写配置这一半复用 save()**，不另写一份 asr.json 的写盘逻辑。
+  // 这是吃过教训的：换机器人那次的根因就是同一件事实现了两遍（settleIdentity 一次、/connect 又一次），
+  // 两边判断不一致就出鬼。asr.json 的 manage.start 有三种写法（字符串/数组/数组套数组）、
+  // 多进程还要落 bat，这套规矩只在 save() 里有，抄一份出来迟早走岔。
+
+  const binDir = () => join(homeDir(), 'tools', 'whisper')
+  const modelDir = () => join(homeDir(), 'tools', 'whisper-models')
+  const DEFAULT_ASR_PORT = 8081
+
+  let installJob = null
+
+  function installStatus() {
+    return {
+      job: installJob ? { ...installJob } : null,
+      models: ASR_MODELS.map((m) => {
+        const st = asrModelState(modelDir(), m.id)
+        return {
+          id: m.id,
+          name: m.name,
+          detail: m.detail,
+          bytes: m.bytes,
+          state: st.state,
+          percent: st.percent || 0,
+          haveBytes: st.bytes || 0,
+        }
+      }),
+      binary: (() => {
+        const exe = join(binDir(), 'whisper-server.exe')
+        return { path: exe, installed: existsSync(exe) }
+      })(),
+      targetDir: binDir(),
+      modelDir: modelDir(),
+      port: DEFAULT_ASR_PORT,
+    }
+  }
+
+  /**
+   * 一键安装：下载 whisper-server → 下载模型 → 写启动配置。
+   *
+   * 为什么二进制和模型分开下：二进制 9 MB 几十秒就完，模型最小 74 MB、最大 1.5 GB。
+   * 全都塞进一个进度条，用户前期看到「0%」很久会以为卡死。
+   *
+   * @param {{modelId?:string, force?:boolean}} o
+   */
+  async function install({ modelId = '', force = false } = {}) {
+    if (installJob && !installJob.done) {
+      return { ok: false, message: '已经有一个在装了，等它完成（或者先取消）' }
+    }
+    const model = ASR_MODELS.find((m) => m.id === modelId) || ASR_MODELS.find((m) => m.id === 'small')
+    const ac = new AbortController()
+    installJob = {
+      modelId: model.id,
+      phase: 'downloading',
+      message: '准备下载…',
+      got: 0,
+      total: 0,
+      percent: 0,
+      done: false,
+      ok: false,
+      error: '',
+      canceled: false,
+      startedAt: Date.now(),
+      ac,
+    }
+    const job = installJob
+    const bump = (phase, message, got, total) => {
+      job.phase = phase
+      job.message = message
+      if (Number.isFinite(got)) job.got = got
+      if (Number.isFinite(total)) job.total = total
+      job.percent = job.total > 0 ? Math.min(99, Math.round((job.got / job.total) * 100)) : 0
+    }
+
+    try {
+      // ① 二进制。已经装过就跳过（除非用户点了「重装」）。
+      const exe = join(binDir(), 'whisper-server.exe')
+      if (force || !existsSync(exe)) {
+        bump('downloading', '下载 whisper.cpp（9 MB）…', 0, WHISPER_PKG.bytes)
+        await downloadWhisperServer({
+          destDir: binDir(),
+          log,
+          onProgress: (got, total) => bump('downloading', '下载 whisper.cpp', got, total || WHISPER_PKG.bytes),
+        })
+        if (job.canceled) throw new Error('已取消')
+      } else {
+        log?.info?.(`whisper-server 已存在，跳过下载：${exe}`)
+      }
+
+      // ② 模型
+      bump('downloading', `下载模型 ${model.name}…`, 0, model.bytes)
+      await downloadAsrModel({
+        destDir: modelDir(),
+        modelId: model.id,
+        log,
+        signal: ac.signal,
+        onProgress: (got, total) => bump('downloading', `下载模型 ${model.name}`, got, total || model.bytes),
+      })
+      if (job.canceled) throw new Error('已取消')
+
+      // ③ 写配置 —— 走 save()，启动命令的三种写法与多进程 bat 都交给它
+      bump('configuring', '写启动配置…', model.bytes, model.bytes)
+      const modelPath = join(modelDir(), model.file)
+      const baseUrl = `http://127.0.0.1:${DEFAULT_ASR_PORT}`
+      // 注意 `--inference-path /audio/transcriptions`：whisper-server 默认的推理路径是
+      // `/inference`，而 DSH 视频插件和 OpenAI 习惯用的都是 `/audio/transcriptions`。
+      // 不显式改的话，探活（打 /health）会成功、真正转写时 404 —— 那种「看着好了其实没好」
+      // 的故障最难查，所以这一步必须写死。
+      const out = save({
+        baseUrl,
+        model: 'whisper-1',
+        manageStart: [
+          exe,
+          '-m', modelPath,
+          '--host', '127.0.0.1',
+          '--port', String(DEFAULT_ASR_PORT),
+          '--inference-path', '/audio/transcriptions',
+        ],
+      })
+      if (!out.ok) throw new Error(out.message || '写配置失败')
+
+      job.phase = 'done'
+      job.done = true
+      job.ok = true
+      job.percent = 100
+      job.message = `装好了（${model.name}）。点「启动服务」就能用。`
+      job.result = { exe, modelPath, baseUrl, model: model.id }
+      log?.info?.(`ASR 一键装好：${exe} + ${modelPath}（${model.name}），配置已写到 ${out.file}`)
+      return { ok: true, ...job.result, message: job.message }
+    } catch (error) {
+      const msg = String(error?.message || error)
+      const canceled = job.canceled || msg === '已取消'
+      job.phase = canceled ? 'canceled' : 'failed'
+      job.done = true
+      job.ok = false
+      job.error = canceled ? '' : msg
+      job.message = canceled ? '已取消（下了一半的会留着，下次接着下）' : `装失败：${msg}`
+      if (canceled) log?.info?.('ASR 安装已取消')
+      else log?.warn?.(`ASR 安装失败：${msg}`)
+      return { ok: false, canceled, message: job.message }
+    }
+  }
+
+  function cancelInstall() {
+    if (!installJob || installJob.done) return { ok: false, message: '没有正在进行的安装' }
+    installJob.canceled = true
+    try { installJob.ac.abort() } catch {}
+    return { ok: true }
+  }
+
+  function clearInstall() {
+    if (installJob && !installJob.done) return { ok: false, message: '还在装，先取消再清' }
+    installJob = null
+    return { ok: true }
+  }
+
+  return {
+    status,
+    save,
+    start,
+    restart,
+    useDiscovered,
+    installHint,
+    configFile,
+    install,
+    installStatus,
+    cancelInstall,
+    clearInstall,
+  }
 }

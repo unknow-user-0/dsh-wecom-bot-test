@@ -307,15 +307,15 @@ group('六、探测：没装 / 装了读不到 / 装了但还没生效')
   ok(after === undefined, '探测期间那个变量被摘掉了')
   ok(String(env.DSH_FFMPEG_PATH).includes('stale'), '探完立刻还原，不污染全局', env.DSH_FFMPEG_PATH)
 
-  const snap = depsSnapshot({ asr: { state: 'down', baseUrl: 'http://127.0.0.1:8080', message: '起不来' } })
-  ok(snap.asr.state === 'down' && snap.asr.code === 'DOWN', 'ASR「配了但没起来」和「没配」分开报', snap.asr.code)
-  ok(snap.asr.canDownload === false, 'ASR 不能「下载」（它是服务不是文件）')
+  const snap = depsSnapshot({})
+  // 语音服务是「服务」不是「文件」：它不该出现在依赖清单里，
+  // 否则「有没有装」和「连不连得上」会被摆成同一件事（见 src/deps/probe.js）。
+  ok(snap.asr === undefined, '依赖快照里没有 asr（它是服务，归功能页管）')
   ok(snap.ffmpeg.canDownload === true && snap.ytdlp.canDownload === true, 'ffmpeg / yt-dlp 可以下载')
   ok(DOWNLOADABLE.length === 2, '可下载清单只有两个')
 
   // needRestart：文件在，但和启动时告诉上游的不是同一个 → 要重启
   const bootDifferent = depsSnapshot({
-    asr: { state: 'ok' },
     manualDirs: { ytdlp: tmp },
     boot: { ytdlp: join(tmp, 'other.exe') },
   })

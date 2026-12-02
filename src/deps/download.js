@@ -16,8 +16,8 @@
 //   （ffmpeg 要重启 DSH 才生效，见 deps/probe.js 的说明）。
 
 import { createHash } from 'node:crypto'
-import { mkdirSync, writeFileSync, renameSync, rmSync, existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdirSync, writeFileSync, renameSync, rmSync, existsSync, statSync, openSync, writeSync, closeSync } from 'node:fs'
+import { join, dirname } from 'node:path'
 import { spawn } from 'node:child_process'
 
 import { findEocd, parseCentralDirectory, pickBinaries, readLocalHeader, inflateEntry, crc32 } from './zip.js'
@@ -76,6 +76,81 @@ export const SOURCES = {
 const RACE_BYTES = 256 * 1024
 /** 单个源测速最长等多久。超过就判「这个源现在不能用」 */
 const RACE_TIMEOUT_MS = 15000
+
+/**
+ * whisper.cpp 的 Windows 发行包。
+ *
+ * ⚠ 版本写死（b5907）而不是 latest：whisper.cpp 的**正式版 v1.9.6 的 release
+ *   assets 是空的**（实测 2026-12-02），能下到二进制的只有 nightly tag。
+ *   用 latest 会指到一个没有资产的页面，下载必然 404，而用户看到的只是「下载失败」。
+ *
+ * 包内 41 个文件，全在 `Release/` 下，一共 23.9 MB 解压后。真正要的只有两类：
+ *   · whisper-server.exe + whisper.dll + ggml.dll + ggml-base.dll
+ *   · ggml-cpu-*.dll 的**全部变体**（11 个，合计约 10 MB）
+ *
+ * 为什么 CPU 变体要全拿：它们是运行时分派的（ggml 按 CPU 指令集挑一个加载）。
+ * 只拿 haswell 的话，老 CPU 直接起不来；全拿也就多 10 MB，而这 10 MB 换来的是
+ * 「在别人的机器上也能跑」—— 这个包是要给别人用的。
+ */
+export const WHISPER_PKG = {
+  tag: 'b5907',
+  asset: 'whisper-bin-x64.zip',
+  bytes: 9168428,
+  urls: [
+    'https://gh-proxy.com/https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip',
+    'https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip',
+  ],
+}
+
+/**
+ * whisper.cpp 的四档模型。
+ *
+ * 体积是**写死的实测字节数**（`Content-Length`），下载前用来判断「这个源给的是不是
+ * 我们要的那个文件」，下载后用来判断「有没有下完整」。不写死就只能信 HTTP 状态码，
+ * 而状态码 200 不保证内容对（代理返回错误页也是 200）。
+ *
+ * 为什么给四档而不是只给一档：CPU 上差异巨大 —— tiny 转 1 分钟音频几秒，
+ * large-v3-turbo 要几分钟。用户机器什么样我们不知道，让他自己按等待时间挑，
+ * 比替他决定一个「下完发现太慢」或「快但听不懂」要诚实。
+ */
+export const ASR_MODELS = [
+  {
+    id: 'tiny',
+    name: 'tiny（74 MB）',
+    detail: '最快，准确率最低。只适合「大概听个响」。',
+    bytes: 77691713,
+    file: 'ggml-tiny.bin',
+  },
+  {
+    id: 'base',
+    name: 'base（142 MB）',
+    detail: '快，中文能听懂个大概。CPU 弱的机器选这个。',
+    bytes: 147951465,
+    file: 'ggml-base.bin',
+  },
+  {
+    id: 'small',
+    name: 'small（466 MB）',
+    detail: '准确度和速度都不错，多数人用这个就够。',
+    bytes: 487601967,
+    file: 'ggml-small.bin',
+  },
+  {
+    id: 'large-v3-turbo',
+    name: 'large-v3-turbo（1.5 GB）',
+    detail: '最准（推荐）。但 CPU 上转写慢，1 分钟音频可能要几分钟。',
+    bytes: 1624555275,
+    file: 'ggml-large-v3-turbo.bin',
+  },
+]
+
+/** 模型的分发源。hf-mirror 是实测唯一在国内能连上的（HF 直连 000、gh-proxy 转 HF 404） */
+export function asrModelUrls(file) {
+  return [
+    `https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/${file}`,
+    `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${file}`,
+  ]
+}
 
 /** 下载进度写在这里，面板轮询 /deps/download/status 就能看到 */
 let job = null
@@ -178,10 +253,23 @@ export function humanBytes(n) {
   return v + ' B'
 }
 
-/** 带进度的 Range 下载：返回整段数据 */
-async function fetchRange(url, start, end, { fetchImpl = fetch, onChunk, timeoutMs = 300000 } = {}) {
+/** 带进度的 Range 下载：返回整段数据
+ *
+ * `perChunkTimeoutMs` 是**静默超时**而不是总超时：下载本身可能要好几分钟
+ * （ASR 的大模型 1.5 GB），但「好几分钟没有任何一个字节」肯定出事了。
+ * 以前只有总超时，配的是 300 秒 —— 那意味着 1.5 GB 的模型只要超过 5 分钟
+ * 就必定失败，而在国内这条线实测 1.4 MB/s，1.5 GB 要 19 分钟。
+ */
+async function fetchRange(url, start, end, { fetchImpl = fetch, onChunk, timeoutMs = 300000, perChunkTimeoutMs = 120000 } = {}) {
   const ac = new AbortController()
-  const timer = setTimeout(() => ac.abort(), timeoutMs)
+  let abortedBy = ''
+  const total = setTimeout(() => { abortedBy = 'total'; ac.abort() }, timeoutMs)
+  let idle = null
+  const bump = () => {
+    if (idle) clearTimeout(idle)
+    idle = setTimeout(() => { abortedBy = 'idle'; ac.abort() }, perChunkTimeoutMs)
+  }
+  bump()
   try {
     const res = await fetchImpl(url, {
       headers: start === null ? {} : { Range: `bytes=${start}-${end}` },
@@ -195,15 +283,19 @@ async function fetchRange(url, start, end, { fetchImpl = fetch, onChunk, timeout
       return buf
     }
     const chunks = []
-    let got = 0
     for await (const chunk of res.body) {
       chunks.push(Buffer.from(chunk))
-      got += chunk.length
+      bump()
       onChunk?.(chunk.length)
     }
     return Buffer.concat(chunks)
+  } catch (error) {
+    if (abortedBy === 'idle') throw new Error(`连续 ${Math.round(perChunkTimeoutMs / 1000)} 秒没收到任何数据，断了`)
+    if (abortedBy === 'total') throw new Error(`下太久被掐断了（超过 ${Math.round(timeoutMs / 1000)} 秒）`)
+    throw error
   } finally {
-    clearTimeout(timer)
+    clearTimeout(total)
+    if (idle) clearTimeout(idle)
   }
 }
 
@@ -357,7 +449,335 @@ function writeAtomic(dest, data) {
 }
 
 /**
- * 下载 yt-dlp。
+ * 断点续传下载。
+ *
+ * 为什么要单独一个（而不是让上面的 fetchRange 加班）：ASR 的模型最大 1.6 GB，
+ * 在一次下载里不遇到抖动才是小概率事件。断了从头来的体验是灾难性的 ——
+ * 用户等 19 分钟，第 18 分钟断一下，进度归零，然后他不会再点第二次。
+ *
+ * 做法是老实的 HTTP Range 续传，但有三处必须小心：
+ *
+ *   ① **服务器可以不理会 Range**。这时它回的是 200 + 整个文件，而不是 206。
+ *      绝不能把这份数据接在旧 `.part` 后面 —— 会拼出一个「大小对、内容全错」
+ *      的文件，而且最后的大小校验还会通过（因为总字节数确实对）。
+ *      所以 200 + 本地有旧数据时，清掉旧数据、用这个响应从头写。
+ *
+ *   ② **Content-Range 的起点必须等于本地已有字节数**。不等就说明这个文件在
+ *      服务器上换过了（换版本、换 CDN 节点回源不一致），旧数据作废。
+ *
+ *   ③ **总大小以服务器给的为准，但要跟源表里写死的数字对一下**。对不上说明
+ *      下的不是我们认识的那个文件（同名不同版本），宁可不装也别装个坏的。
+ *
+ * @param {object} o
+ * @param {string} o.url
+ * @param {string} o.dest 最终路径。下载过程中写 `<dest>.part`
+ * @param {number} [o.expectBytes] 源表里写死的字节数，0 = 不校验
+ * @param {AbortSignal} [o.signal]
+ * @param {(got:number, total:number)=>void} [o.onProgress]
+ * @param {Function} [o.fetchImpl]
+ * @param {number} [o.stallMs] 多久没收到数据算断了（默认 2 分钟）
+ * @returns {Promise<{path:string, bytes:number, resumedFrom:number}>}
+ */
+export async function downloadResumable({
+  url,
+  dest,
+  expectBytes = 0,
+  signal,
+  onProgress,
+  fetchImpl = fetch,
+  stallMs = 120000,
+} = {}) {
+  const part = `${dest}.part`
+  ensureDir(dirname(dest))
+
+  let have = 0
+  try { have = statSync(part).size } catch { have = 0 }
+  // 比预期还大 = 这份 .part 是别的版本/别的源留下的，接了就是垃圾
+  if (expectBytes > 0 && have > expectBytes) {
+    try { rmSync(part, { force: true }) } catch {}
+    have = 0
+  }
+  // 上次其实下完了，只是没来得及改名（比如杀进程、关机）
+  if (expectBytes > 0 && have === expectBytes && have > 0) {
+    renameSyncSafe(part, dest)
+    onProgress?.(have, have)
+    return { path: dest, bytes: have, resumedFrom: have }
+  }
+
+  // 内部 controller：既响应外部取消，也响应「太久没数据」
+  const ac = new AbortController()
+  let abortedBy = ''
+  const onOuterAbort = () => { abortedBy = 'canceled'; try { ac.abort() } catch {} }
+  if (signal) {
+    if (signal.aborted) { abortedBy = 'canceled'; ac.abort() }
+    else signal.addEventListener('abort', onOuterAbort, { once: true })
+  }
+  let stallTimer = null
+  const armStall = () => {
+    clearTimeout(stallTimer)
+    stallTimer = setTimeout(() => { abortedBy = 'stalled'; try { ac.abort() } catch {} }, stallMs)
+  }
+
+  let res
+  try {
+    armStall()
+    res = await fetchImpl(url, {
+      headers: have > 0 ? { Range: `bytes=${have}-` } : {},
+      redirect: 'follow',
+      signal: ac.signal,
+    })
+  } catch (error) {
+    clearTimeout(stallTimer)
+    signal?.removeEventListener?.('abort', onOuterAbort)
+    if (abortedBy === 'canceled') throw new Error('已取消')
+    throw new Error(`连不上下载源：${error?.message || error}`)
+  }
+
+  let total = expectBytes
+  let startAt = 0
+  if (res.ok && res.status === 206) {
+    const cr = String(res.headers.get('content-range') || '').trim()
+    const m = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(cr)
+    if (!m) {
+      clearTimeout(stallTimer)
+      try { await res.body?.cancel?.() } catch {}
+      throw new Error(`服务器回 206 但 Content-Range 读不懂（${cr || '空'}），不敢接着下`)
+    }
+    const from = Number(m[1])
+    const size = m[3] === '*' ? 0 : Number(m[3])
+    if (from !== have) {
+      clearTimeout(stallTimer)
+      try { await res.body?.cancel?.() } catch {}
+      try { rmSync(part, { force: true }) } catch {}
+      throw new Error(`服务器说从第 ${from} 字节开始，本地有 ${have} 字节，对不上（文件可能更新过）。已清掉，再点一次就能从头下。`)
+    }
+    if (size > 0) total = size
+    startAt = have
+  } else if (res.ok) {
+    // 200：服务器没理会 Range（或本来就没带）。本地旧数据必须丢掉，理由见上面 ①
+    if (have > 0) { try { rmSync(part, { force: true }) } catch {} }
+    const len = Number(res.headers.get('content-length') || 0)
+    if (len > 0) total = len
+    startAt = 0
+  } else {
+    clearTimeout(stallTimer)
+    try { await res.body?.cancel?.() } catch {}
+    throw new Error(`HTTP ${res.status}`)
+  }
+
+  if (expectBytes > 0 && total > 0 && total !== expectBytes) {
+    clearTimeout(stallTimer)
+    try { await res.body?.cancel?.() } catch {}
+    try { rmSync(part, { force: true }) } catch {}
+    throw new Error(`大小对不上：这个源给的 ${total} 字节，我们要的是 ${expectBytes}（可能是别的版本），不装了`)
+  }
+
+  let got = startAt
+  const fd = openSync(part, startAt > 0 && existsSync(part) ? 'a' : 'w')
+  try {
+    onProgress?.(got, total)
+    if (!res.body) {
+      const buf = Buffer.from(await res.arrayBuffer())
+      writeSync(fd, buf, 0, buf.length, got)
+      got += buf.length
+      onProgress?.(got, total || got)
+    } else {
+      for await (const chunk of res.body) {
+        armStall()
+        const buf = Buffer.from(chunk)
+        writeSync(fd, buf, 0, buf.length, got)
+        got += buf.length
+        onProgress?.(got, total || got)
+      }
+    }
+  } catch (error) {
+    clearTimeout(stallTimer)
+    signal?.removeEventListener?.('abort', onOuterAbort)
+    if (abortedBy === 'canceled') throw new Error('已取消')
+    if (abortedBy === 'stalled') {
+      throw new Error(`下了 ${humanBytes(got)} 之后就没有数据了（超过 ${Math.round(stallMs / 1000)} 秒），已暂停。已下的部分留着，再点一次会接着下。`)
+    }
+    // 网络断了也保留 .part：这是续传的全部意义
+    throw new Error(`下载中断（已下 ${humanBytes(got)}，进度保留）：${error?.message || error}`)
+  } finally {
+    clearTimeout(stallTimer)
+    try { closeSync(fd) } catch {}
+    signal?.removeEventListener?.('abort', onOuterAbort)
+  }
+
+  if (total > 0 && got !== total) {
+    throw new Error(`下完只有 ${humanBytes(got)}，应该是 ${humanBytes(total)}。进度保留，再点一次会接着下。`)
+  }
+  renameSyncSafe(part, dest)
+  return { path: dest, bytes: got, resumedFrom: startAt }
+}
+
+/** 改名，失败时把 .part 留着（下次还能续），并把 Windows 的「文件被占用」说人话 */
+function renameSyncSafe(part, dest) {
+  try { rmSync(dest, { force: true }) } catch {}
+  try {
+    renameSync(part, dest)
+  } catch (error) {
+    if (error?.code === 'EPERM' || error?.code === 'EACCES' || error?.code === 'EBUSY') {
+      throw new Error(`写不进 ${dest}：这个文件正被占用。等它跑完再试，或者先把 DSH 关掉。`)
+    }
+    throw error
+  }
+}
+
+/**
+ * 下载 whisper.cpp 的 Windows 二进制（只取要用的那些文件，不整包解压）。
+ *
+ * 和 downloadFfmpeg 的差别：那个挑 `bin/*.exe`，这个挑 `Release/*`，
+ * 而且要的分两种 —— 固定名单（server + dll）和按模式匹配的一批（ggml-cpu-*）。
+ * 所以没有复用 pickBinaries（它只认 `/bin/<文件名>` 这一种后缀）。
+ *
+ * @param {{destDir:string, fetchImpl?:Function, log?:object, onProgress?:Function}} o
+ */
+export async function downloadWhisperServer({ destDir, fetchImpl = fetch, log, onProgress } = {}) {
+  ensureDir(destDir)
+  const failures = []
+  for (const url of WHISPER_PKG.urls) {
+    try {
+      return await fetchWhisperFrom(url, { destDir, fetchImpl, log, onProgress })
+    } catch (error) {
+      failures.push(`${url.split('/')[2]}：${String(error?.message || error).slice(0, 100)}`)
+      log?.warn?.(`whisper 二进制从 ${url.split('/')[2]} 没下成：${error?.message || error}`)
+    }
+  }
+  throw new Error(`whisper.cpp 的下载源都不通（${failures.join('；')}）`)
+}
+
+/** 从一个源上取 whisper 运行所需的文件（单个源，失败就抛）
+ *
+ * **整包下下来再本地解析**，不走 fetchFromZip 那套「远程逐个 range 取」。
+ * 原因：这个包 9 MB 但要挑 15 个文件，逐个 range 每个文件至少两次往返
+ * （local header + 数据段），而实测 gh-proxy 每次往返要 3 秒建连 ——
+ * 30 次往返就是 90 秒起，比整包下还慢一个数量级。
+ * 整包只有 9 MB、一次请求，下完在内存里解，快且稳。
+ */
+async function fetchWhisperFrom(url, { destDir, fetchImpl, log, onProgress } = {}) {
+  // ① 一次 GET 拿整包（带进度）。
+  //    不用 `Range: bytes=0-0` 探大小：实测 gh-proxy 对这个写法会把连接吊到超时
+  //    （30 秒一个字节都不回），而 `bytes=100-199` 是正常的 —— 这个代理的 0 字节边界有毛病。
+  let buf
+  try {
+    buf = await fetchRange(url, null, undefined, {
+      fetchImpl,
+      onChunk: (n) => onProgress?.(n, WHISPER_PKG.bytes),
+    })
+  } catch (error) {
+    throw new Error(`下载失败：${error?.message || error}`)
+  }
+  if (buf.length !== WHISPER_PKG.bytes) {
+    throw new Error(`这个包 ${buf.length} 字节，预期 ${WHISPER_PKG.bytes}（上游可能换了资产），不装了`)
+  }
+
+  // ② 尾部找 EOCD → ③ 中央目录（都在内存里，零往返）
+  const tailLen = Math.min(131072, buf.length)
+  const tailStart = buf.length - tailLen
+  const eocd = findEocd(buf.subarray(tailStart), tailStart, buf.length)
+  if (!eocd) throw new Error('zip 目录索引读不出来（结构不认识）')
+  const entries = parseCentralDirectory(buf.subarray(eocd.cdOffset, eocd.cdOffset + eocd.cdSize))
+
+  // ④ 挑要的文件：固定几个 + 全部 ggml-cpu-* 变体
+  // 目录判断用 `Release/` 而不是 `/Release/`：包内路径就是 `Release/xxx`（没有前导斜杠），
+  // 用后缀匹配会把全部文件漏掉 —— 第一次就栽在这上面，报的是「包里没有 whisper-server.exe」。
+  const FIXED = new Set(['whisper-server.exe', 'whisper.dll', 'ggml.dll', 'ggml-base.dll'])
+  const picked = []
+  for (const entry of entries.values()) {
+    const base = entry.name.split('/').pop()
+    if (!/(^|\/)Release\//.test(entry.name)) continue
+    if (FIXED.has(base) || /^ggml-cpu-.*\.dll$/i.test(base)) picked.push(entry)
+  }
+  if (!picked.some((e) => e.name.endsWith('whisper-server.exe'))) {
+    throw new Error('这个包里没有 whisper-server.exe（上层目录结构变了？）')
+  }
+
+  // ⑤ 解压 + CRC-32 双校验（inflateEntry 自带大小和校验码两道）
+  ensureDir(destDir)
+  const written = []
+  for (const entry of picked) {
+    // 注意传给 readLocalHeader 的是**从 local header 起始处切下来的片段**，
+    // 不是整个 buf —— 它第一件事就是校验 `buf.readUInt32LE(0) === 0x04034b50`，
+    // 而返回的 dataStart 又是相对整个文件的绝对偏移（因为它要配合 fetchExact 用）。
+    // 传整个 buf 会让签名校验读到文件头的 "PK\x03\x04" 之前的字节，直接抛「本地头不对」。
+    const { dataStart } = readLocalHeader(buf.subarray(entry.localHeaderOffset, entry.localHeaderOffset + 30), entry)
+    const raw = buf.subarray(dataStart, dataStart + entry.compSize)
+    const data = inflateEntry(raw, entry)
+    const name = entry.name.split('/').pop()
+    const dest = join(destDir, name)
+    writeAtomic(dest, data)
+    written.push({ name, path: dest, bytes: data.length })
+  }
+  const server = written.find((w) => w.name === 'whisper-server.exe')
+  log?.info?.(`whisper.cpp 已就绪：${written.length} 个文件 → ${destDir}（server ${humanBytes(server.bytes)}）`)
+  return { ok: true, dir: destDir, server: server.path, files: written, bytes: written.reduce((a, w) => a + w.bytes, 0) }
+}
+
+/**
+ * 下载一个 whisper 模型。
+ *
+ * 走 downloadResumable（`.part` + Range），因为大档 1.5 GB，
+ * 中间断一次就得能接着下 —— 见 downloadResumable 的注释。
+ */
+export async function downloadAsrModel({ destDir, modelId, fetchImpl = fetch, log, onProgress, signal } = {}) {
+  const model = ASR_MODELS.find((x) => x.id === modelId)
+  if (!model) throw new Error(`不认识的模型：${modelId}`)
+  ensureDir(destDir)
+  const dest = join(destDir, model.file)
+
+  // 已经下过且大小对得上：直接用，不重复下 1.5 GB
+  try {
+    if (statSync(dest).size === model.bytes) {
+      log?.info?.(`模型已存在且大小正确：${dest}`)
+      return { ok: true, path: dest, bytes: model.bytes, model, skipped: true }
+    }
+  } catch {}
+
+  const failures = []
+  for (const url of asrModelUrls(model.file)) {
+    try {
+      const host = new URL(url).host
+      const r = await downloadResumable({
+        url,
+        dest,
+        expectBytes: model.bytes,
+        fetchImpl,
+        signal,
+        onProgress: (got, total) => onProgress?.(got, total, host),
+      })
+      log?.info?.(`模型已下载：${dest}（${humanBytes(r.bytes)}${r.resumedFrom ? `，其中 ${humanBytes(r.resumedFrom)} 是上次下的` : ''}）`)
+      return { ok: true, path: dest, bytes: r.bytes, model, resumedFrom: r.resumedFrom, source: host }
+    } catch (error) {
+      const msg = String(error?.message || error)
+      // 用户主动取消就别接着试下一个源了
+      if (msg === '已取消') throw error
+      failures.push(`${new URL(url).host}：${msg.slice(0, 100)}`)
+      log?.warn?.(`模型从 ${new URL(url).host} 没下成：${msg}`)
+    }
+  }
+  throw new Error(`模型下载失败（${failures.join('；')}）`)
+}
+
+/** 某个模型现在什么状态：没下 / 下了一半 / 下好了 */
+export function asrModelState(destDir, modelId) {
+  const model = ASR_MODELS.find((x) => x.id === modelId)
+  if (!model) return { state: 'unknown' }
+  const dest = join(destDir, model.file)
+  const part = `${dest}.part`
+  let have = 0
+  try { have = statSync(part).size } catch {}
+  let full = 0
+  try { full = statSync(dest).size } catch {}
+  if (full === model.bytes) return { state: 'ready', path: dest, bytes: full, model }
+  // 大小不对的「成品」当作没下（可能是被截断的旧文件）
+  if (full > 0) return { state: 'broken', path: dest, bytes: full, model }
+  if (have > 0) return { state: 'partial', path: part, bytes: have, model, percent: Math.round((have / model.bytes) * 100) }
+  return { state: 'missing', model }
+}
+
+/** 下载 yt-dlp。
  *
  * @param {{destDir:string, sources?:object[], fetchImpl?:Function, log?:object}} o
  */

@@ -1733,6 +1733,12 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
       const [busy, setBusy] = useState('')
       const [form, setForm] = useState({ baseUrl: '', model: '', language: '', key: '' })
       const [hint, setHint] = useState(null)
+      const [inst, setInst] = useState(null)          // /asr/install/status 的整包
+      const [instModel, setInstModel] = useState('')  // 选中的模型档位
+      const [instBusy, setInstBusy] = useState('')    // 正在发的请求
+      // null = 还没点过，按「装没装」自己定：没装就默认展开（第一次进来
+      // 最该看见的就是「怎么装」），装好了就默认收起，别占地方。
+      const [instOpen, setInstOpen] = useState(null)
 
       const load = useCallback(async () => {
         const r = await get('/asr')
@@ -1741,7 +1747,24 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
           setForm((f) => ({ ...f, baseUrl: r.baseUrl || '', model: r.model || '', language: r.language || '' }))
         }
       }, [])
+      const loadInst = useCallback(async () => {
+        const r = await get('/asr/install/status')
+        if (r && r.ok) {
+          setInst(r)
+          setInstModel((m) => m || (r.models || [])[2]?.id || (r.models || [])[0]?.id || '')
+        }
+      }, [])
       useEffect(() => { void load() }, [load])
+      useEffect(() => { void loadInst() }, [loadInst])
+
+      // 安装中每 1.5 秒问一次进度。只在「真的在装」时轮询 ——
+      // 装完了还一直打接口，面板开着会一直有流量。
+      const installing = Boolean(inst?.job && !inst.job.done)
+      useEffect(() => {
+        if (!installing) return undefined
+        const t = setInterval(() => { void loadInst() }, 1500)
+        return () => clearInterval(t)
+      }, [installing, loadInst])
 
       const save = async () => {
         setBusy('save')
@@ -1770,10 +1793,106 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
         const r = await get('/asr/hint')
         setHint(r)
       }
+      const doInstall = async () => {
+        setInstBusy('install')
+        const r = await post('/asr/install', { model: instModel })
+        setInstBusy('')
+        if (!r?.ok) toast(r?.message || '装不了', 'err')
+        else toast('开始下了，进度就在下面', 'ok')
+        void loadInst()
+      }
+      const doCancel = async () => {
+        setInstBusy('cancel')
+        await post('/asr/install/cancel', {})
+        setInstBusy('')
+        void loadInst()
+      }
+      const doClearInst = async () => {
+        await post('/asr/install/clear', {})
+        void loadInst()
+      }
 
       const state = st?.state
       const color = state === 'ok' ? '#16a34a' : state === 'down' ? '#b45309' : '#b91c1c'
       const asrHint = '看视频时听台词要用它。没配也能看，只是听不见声音。'
+
+      // ---- 一键装好（whisper.cpp）----
+      // 这块要自己造进度条，不用依赖页那个：那个是 ffmpeg/yt-dlp 的 job，
+      // 两件事共用一个 job 槽位会互相顶掉（下 ffmpeg 的时候点装语音就乱了）。
+      const instJob = inst?.job || null
+      const models = inst?.models || []
+      const picked = models.find((m) => m.id === instModel) || null
+      const binOk = Boolean(inst?.binary?.installed)
+      const open = instOpen === null ? !binOk : instOpen
+      const installBlock = h('div', { style: { marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--wb-line, #eee)' } },
+        h('div', { className: 'wb-between' },
+          h('div', null,
+            h('div', { style: { fontWeight: 600 } }, '不想自己装？点一下就行'),
+            h('div', { className: 'wb-dim wb-small' },
+              binOk
+                ? 'whisper.cpp 已经装好了，换个模型或重装都可以。'
+                : '会把 whisper.cpp 和模型下到 ' + (inst?.targetDir || '~/.dsh/tools/whisper') + '，全离线，语音不出本机。')),
+          h(Btn, { kind: 'ghost', sm: true, onClick: () => setInstOpen(!open) }, open ? '收起' : '装一个')),
+
+        open
+          ? h('div', { style: { marginTop: 10 } },
+            // 模型四档，按等待时间排（体积就是等待时间）
+            h('div', { className: 'wb-dim wb-small', style: { marginBottom: 6 } }, '选一个模型（越大越准，也越慢）：'),
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 8 } },
+              models.map((m) => {
+                const usable = m.state === 'ready'
+                return h('label', { key: m.id, style: { display: 'flex', gap: 8, alignItems: 'flex-start', cursor: installing ? 'default' : 'pointer' } },
+                  h('input', {
+                    type: 'radio', name: 'asr-model', checked: instModel === m.id,
+                    disabled: installing,
+                    onChange: () => setInstModel(m.id),
+                    style: { marginTop: 3 },
+                  }),
+                  h('div', null,
+                    h('div', null, m.name,
+                      usable ? h('span', { className: 'wb-small', style: { color: '#16a34a', marginLeft: 6 } }, '已下载') : null,
+                      m.state === 'partial' ? h('span', { className: 'wb-small', style: { color: '#b45309', marginLeft: 6 } }, '下了一半（' + m.percent + '%），会接着下') : null),
+                    h('div', { className: 'wb-dim wb-small' }, m.detail)))
+              })),
+
+            // 进度 / 结果
+            instJob
+              ? h('div', { style: { marginBottom: 8 } },
+                h('div', { className: 'wb-dim wb-small', style: { marginBottom: 6 } },
+                  (instJob.message || '') + (instJob.total ? ' · ' + Math.round((instJob.got || 0) / 1048576) + ' / ' + Math.round(instJob.total / 1048576) + ' MB' : '')),
+                h('div', { style: { height: 6, background: 'var(--wb-line, #eee)', borderRadius: 3, overflow: 'hidden' } },
+                  h('div', {
+                    style: {
+                      height: '100%',
+                      width: Math.max(2, instJob.done ? 100 : (instJob.percent || 0)) + '%',
+                      background: instJob.done ? (instJob.ok ? '#16a34a' : (instJob.phase === 'canceled' ? '#94a3b8' : '#dc2626')) : 'var(--wb-accent, #2563eb)',
+                      transition: 'width .3s',
+                    },
+                  })),
+                h('div', { style: { display: 'flex', gap: 6, marginTop: 6 } },
+                  !instJob.done && instJob.phase !== 'configuring'
+                    ? h(Btn, { sm: true, kind: 'ghost', disabled: instBusy === 'cancel', onClick: () => void doCancel() }, '取消')
+                    : null,
+                  instJob.done
+                    ? h(Btn, { sm: true, kind: 'ghost', onClick: () => void doClearInst() }, '知道了')
+                    : null,
+                  instJob.done && instJob.ok
+                    ? h(Btn, { sm: true, kind: 'primary', onClick: () => void start() }, '现在启动')
+                    : null))
+              : null,
+
+            h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+              h(Btn, {
+                kind: 'primary', sm: true,
+                disabled: installing || instBusy === 'install' || !picked,
+                onClick: () => void doInstall(),
+              }, installing ? '正在装…' : (binOk && picked?.state === 'ready' ? '重新装一遍' : '装这个')),
+              h('span', { className: 'wb-dim wb-small' },
+                picked ? '下 ' + (binOk ? '模型（约 ' + Math.round(picked.bytes / 1048576) + ' MB）' : 'whisper.cpp + 模型') : '')),
+            h('div', { className: 'wb-dim wb-small', style: { marginTop: 6 } },
+              '下完会自动把启动配置写好（端口 ' + (inst?.port || 8081) + '），点上面「启动服务」就能用。'))
+          : null)
+
       const body = h('div', null,
         h('div', { className: 'wb-between', style: { marginBottom: 8 } },
           h('div', null,
@@ -1784,6 +1903,8 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
             st?.manageStart ? h(Btn, { kind: 'ghost', sm: true, disabled: !!busy, onClick: () => void start() },
               busy === 'start' ? '启动中…' : '启动服务') : null,
             h(Btn, { kind: 'ghost', sm: true, onClick: () => void showHint() }, hint ? '收起安装说明' : '没有服务？看怎么装'))),
+
+        installBlock,
 
         // 本机已有的 ASR 部署：一键把它配进来
         (st?.discovery || []).length
@@ -1824,9 +1945,10 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
     // 这三件都是「看视频」这条链路上的前置条件，原先散成两块 Card，还漏了 yt-dlp
     // 这一环（它是「链接能不能看」，登录是「看清不清楚」，ASR 是「听不听得到台词」）。
     /**
-     * 「依赖」页：ffmpeg / yt-dlp / 语音服务。
+     * 「依赖」页：ffmpeg / yt-dlp（语音服务不在这页 —— 它是「服务」不是「程序」，
+     * 完整的配置界面在功能页，这里原来那一行给不出输入框/本机发现/一键装）。
      *
-     * 为什么单独一页而不是塞在「功能」里：这三样是**外部程序**，跟插件自己的开关不同 ——
+     * 为什么单独一页而不是塞在「功能」里：这两样是**外部程序**，跟插件自己的开关不同 ——
      * 它们会装不上、会缺、会需要下载几十兆的东西，用户出事时第一反应是来这一页看。
      * 混在功能区里，用户翻半天找不到「到底装没装」。
      *
@@ -1850,7 +1972,6 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
       const [busy, setBusy] = useState('')      // 正在做事的依赖 id
       const [job, setJob] = useState(null)
       const [manual, setManual] = useState({})  // 选择器不可用时的退路：手填目录
-      const [hints, setHints] = useState(null)   // ASR 的安装说明（点了才取，不白占请求）
       const [tick, setTick] = useState(0)
 
       const load = useCallback(async () => {
@@ -1906,30 +2027,12 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
         else { setBusy(''); toast(r?.message || '开始不了', 'err') }
       }
 
-      // ASR 不是文件，没有「下载」也没有「手动连接」；
-      // 它要的是「起不起来」。所以给它一个专门的按钮，点了直接试连。
-      const startAsr = async () => {
-        setBusy('asr')
-        const r = await post('/asr/start', { waitMs: 60000 })
-        setBusy('')
-        await load()
-        toast(r?.ok ? '语音服务起来了' : (r?.message || '没起来'), r?.ok ? 'ok' : 'err')
-      }
-      // 「怎么装」：把三种办法摊开。装不了的东西光说「没装」等于没说。
-      const showAsrHint = async () => {
-        const r = await get('/asr/hint')
-        if (!r?.ok) return toast(r?.message || '取不到安装说明', 'err')
-        setHints(r.options || [])
-      }
-
       const rowOf = (d) => {
         if (!d) return null
         const okColor = d.ok ? '#16a34a' : '#dc2626'
-        const status = d.id === 'asr'
-          ? (d.ok ? '能用' : (d.state === 'down' ? '连不上（配了但没启动）' : '还没配'))
-          : d.ok
-            ? (d.code === 'EACCES' || d.code === 'EPERM' ? '找得到但读不到' : '已安装')
-            : '没装'
+        const status = d.ok
+          ? (d.code === 'EACCES' || d.code === 'EPERM' ? '找得到但读不到' : '已安装')
+          : '没装'
         return h('div', { key: d.id, style: { borderTop: '1px solid var(--wb-line, #eee)', paddingTop: 12, marginBottom: 16 } },
           h('div', { className: 'wb-between', style: { marginBottom: 6, gap: 8, flexWrap: 'wrap' } },
             h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 8 } },
@@ -1937,12 +2040,6 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
               h('span', { className: 'wb-small', style: { color: okColor } }, status)),
             h('div', { style: { display: 'flex', gap: 6 } },
               h(Btn, { sm: true, kind: 'ghost', disabled: busy === d.id, onClick: () => void recheck(d.id) }, '重新检测'),
-              d.id === 'asr'
-                ? h(Btn, { sm: true, kind: 'ghost', disabled: busy === 'asr', onClick: () => void showAsrHint() }, '怎么装')
-                : null,
-              d.id === 'asr'
-                ? h(Btn, { sm: true, kind: 'primary', disabled: busy === 'asr' || d.ok, onClick: () => void startAsr() }, d.state === 'down' ? '试着启动' : '去启动')
-                : null,
               d.canDownload ? h(Btn, { sm: true, kind: 'ghost', disabled: busy === d.id, onClick: () => void pick(d.id) }, '手动连接') : null,
               d.canDownload ? h(Btn, {
                 sm: true, kind: 'primary',
@@ -1973,15 +2070,6 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
           d.needRestart
             ? h('div', { className: 'wb-dim wb-small', style: { marginTop: 4, color: '#b45309' } },
               '已经装好了，但要重启一次 DSH 才会真正用上（插件在启动时就把路径交给上游了）。')
-            : null,
-
-          // ASR 的安装说明：三种办法摊开，用户自己对号入座
-          d.id === 'asr' && hints
-            ? h('div', { style: { marginTop: 8, padding: '8px 10px', background: 'var(--wb-fill, #f7f8fa)', borderRadius: 8 } },
-              hints.map((o) => h('div', { key: o.id, style: { marginBottom: 6 } },
-                h('div', { style: { fontSize: 12, fontWeight: 600 } }, o.name),
-                h('div', { className: 'wb-dim wb-small' }, o.detail))),
-              h(Btn, { sm: true, kind: 'ghost', onClick: () => setHints(null) }, '收起'))
             : null,
 
           manual[d.id] && d.canDownload
@@ -2020,19 +2108,25 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
               : null)
 
       // 三行状态 + 下载进度，两处共用。向导里只要这三行，不要外层标题卡。
-      const rows = [rowOf(deps.ffmpeg), rowOf(deps.ytdlp), rowOf(deps.asr), job ? downloadCard() : null]
+      // 语音服务（ASR）不在这三行里：它不是「一个程序文件在不在」，
+      // 而是一整套「装哪档模型、起没起来、端口多少」。所以下面的依赖页里单独给它一张卡
+      // （见 2190 行附近），向导那一步则只留一句指路 —— 向导里放 1.5G 的下载器
+      // 会把「配完就能用」这一步拖成半小时。
+      const rows = [rowOf(deps.ffmpeg), rowOf(deps.ytdlp), job ? downloadCard() : null]
 
       if (bare) {
         return h('div', null,
           h('div', { className: 'wb-muted wb-small', style: { marginBottom: 10 } },
             '装到 ' + (deps.destDir || '~/.dsh/tools') + ' 就行，插件自己会找。缺哪个都不影响聊天，只影响对应的那项能力。'),
-          ...rows)
+          ...rows,
+          h('div', { className: 'wb-dim wb-small', style: { marginTop: 8 } },
+            '语音转文字（听不听得到视频里的台词）要单独配，装好以后在「依赖」页最下面。'))
       }
 
       return h('div', { className: 'wb-page' },
         h(Card, {
           title: '外部程序',
-          hint: '这三样不是插件的一部分，是插件要用的外部程序。装好了机器人才能看视频、下 B 站链接、听清台词。',
+          hint: '这几样不是插件的一部分，是插件要用的外部程序。装好了机器人才能看视频、下 B 站链接。要听清台词还得把下面的语音服务配好。',
         },
           h('div', { className: 'wb-muted wb-small', style: { marginBottom: 10 } },
             '装在：' + (deps.destDir || '~/.dsh/tools') + '。放到这个目录里，插件会自动找到，不用改任何配置。'),
@@ -2043,8 +2137,12 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
 
         rowOf(deps.ffmpeg),
         rowOf(deps.ytdlp),
-        rowOf(deps.asr),
         job ? downloadCard() : null,
+
+        // 语音服务：不是「一个文件在不在」，是「服务起没起来、模型下没下」，
+        // 所以它自己一整块（输入框、本机发现、一键装），不塞进上面那三行里。
+        h('div', { style: { borderTop: '1px solid var(--wb-line, #eee)', paddingTop: 12 } },
+          h(Asr, { toast, bare: true })),
 
         // 源表：给高级用户看的，平时不用管
         info?.sources
@@ -2065,8 +2163,9 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
       const y = st?.video?.ytdlp
       const yOk = !!y?.ok
       // ffmpeg 和 yt-dlp 是两件事：yt-dlp 决定「链接能不能下」，ffmpeg 决定「下下来能不能拆成画面」。
-      // 这三样（ffmpeg / yt-dlp / 语音服务）的安装状态和下载已经搬去「依赖」页了 ——
-      // 这里是「功能」页，只管「开了这个功能会怎么样」。所以这里不再重复贴路径和安装说明。
+      // 这两样外部程序、还有语音服务，安装状态和下载/配置全在「依赖」页 ——
+      // 这里是「功能」页，只管「开了这个功能会怎么样」。所以这里不再重复贴路径和安装说明，
+      // 只在「现在的状态」里说清缺了谁、会有什么后果，以及去哪儿补。
       const f = st?.video?.ffmpegInfo
       const fOk = f ? !!f.ok : null // null = 还在检查
       const fColor = fOk === null ? '#94a3b8' : fOk ? '#16a34a' : '#dc2626'
@@ -2089,10 +2188,12 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
               : fOk
                 ? '抽帧工具在，发视频过来能看。B 站链接：' + (yOk ? '能下。' : '下不了（缺下载工具）。')
                 : '抽帧工具没装好，别人发视频过来会解析失败。这是缺外部工具，不是插件坏了。')),
+          // 台词那一层要单独说：缺语音服务时上游静默降级、不报错，
+          // 用户只会觉得「怎么没听见声音」。而装/配的入口在依赖页，这里给个指路，
+          // 别让人在功能页翻半天。
+          h('div', { className: 'wb-dim wb-small', style: { marginTop: 4 } },
+            '能不能听见台词，要看「依赖」页里的语音服务配好没有。'))
 
-        // ③ 语音转文字
-        h('div', { style: { borderTop: '1px solid var(--wb-line, #eee)', paddingTop: 12 } },
-          h(Asr, { toast, bare: true })))
     }
 
     // ---------------- 额度 ----------------
@@ -2625,7 +2726,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
           step === 3 ? h('div', null,
             // 这一步的唯一目的：让人知道「还要去装东西」。不拦着用户往下走 ——
             // 缺东西只影响看视频/下链接，聊天本身照常，硬拦会把人卡在装依赖上再也进不来。
-            h('p', { className: 'wb-hint' }, '还差三样外部程序。它们不是插件的一部分，是插件要用的东西：视频要 ffmpeg 才能拆成画面，B 站链接要 yt-dlp 才能下，听清台词要语音服务。'),
+            h('p', { className: 'wb-hint' }, '还差外部程序。它们不是插件的一部分，是插件要用的东西：视频要 ffmpeg 才能拆成画面，B 站链接要 yt-dlp 才能下。听清台词用的语音服务在「功能」页单独配，这里不用管。'),
             h('p', { className: 'wb-hint', style: { marginTop: 8 } }, '下面点「下载」就行，装哪儿插件自己会找。现在不装也能用，只是那几项能力用不了；以后在「依赖」页随时能回来配。'),
             h('div', { style: { height: 12 } }),
             h(DepsSection, { toast, bare: true }),
