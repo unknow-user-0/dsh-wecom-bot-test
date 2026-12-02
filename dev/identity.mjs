@@ -61,7 +61,7 @@ console.log('\n② clearIdentity 的取舍')
     features: { browser: 'admin' },
     model: { provider: 'p', model: 'm' },
   }
-  const after = identity.clearIdentity(before, { reason: 'test' })
+  const after = identity.clearIdentity(before)
   ok(after.admins === undefined, '管理员被清掉')
   ok(after.allow === undefined, '白名单被清掉')
   ok(after.accessMode === undefined, '准入模式被清掉（否则清空白名单后变成对全企业开放）')
@@ -70,7 +70,7 @@ console.log('\n② clearIdentity 的取舍')
   ok(after.features?.browser === 'admin', '能力档位保留')
   ok(after.model?.provider === 'p', '模型选择保留')
   ok(after.botId === 'aibB' && after.identityOf === 'aibB', '记下新的 botId')
-  ok(after.lastIdentitySwitch?.from === 'aibA' && after.lastIdentitySwitch?.to === 'aibB', '留下换机器人的说明')
+  ok(after.lastIdentitySwitch === undefined, '不再留「换过机器人」的常驻记录（那是一次性事件，会变成消不掉的横幅）')
   ok(before.admins?.length === 1, '不改入参（纯函数）')
 }
 
@@ -154,13 +154,51 @@ console.log('\n⑤ 走 /connect 换机器人')
   ok(afterSwitch.botName === '海棠', '名字留着')
   ok(afterSwitch.merge?.waitSec === 7, '偏好留着')
   ok(Boolean(r?.switched), '响应里说明发生了切换')
-  ok(String(r?.notice?.text || '').includes('重新'), '给用户一句「要重新配」的说明')
+  ok(r?.switched?.from === 'aibOLD' && r?.switched?.to === 'aibNEW', '切换说明里能看出从哪台到哪台')
 
   const st = await host.callRoute('/wecom-bot/api/state', {})
-  ok(Boolean(st?.identitySwitch), '面板能从 /state 拿到这句说明')
+  ok(st?.identitySwitch === undefined, '面板不再收到常驻横幅数据')
 
   const pc = publicConfig(afterSwitch)
-  ok(pc.identitySwitch === undefined, 'publicConfig 不额外塞东西（说明走 /state）')
+  ok(pc.identitySwitch === undefined, 'publicConfig 不额外塞东西')
+
+  dispose?.()
+  host.dispose?.()
+  try { host.server?.close?.() } catch {}
+}
+
+// --------------------------- ⑤b 恢复出厂后重填同一台：不许判成换机器人
+console.log('\n⑤b 恢复出厂后填回同一台机器人')
+{
+  // 「一键重置 → 恢复出厂」会把整个 config.json 删掉，botId 和 identityOf 一起没了。
+  // 用户回到面板重新填的是同一台机器人，这时从 '' 变成 aibSAME 只是「第一次记账」，
+  // 不是换机器人 —— 以前的 /connect 只比 `want !== cfg.botId`，会在这里误判，
+  // 把用户刚配好的东西又清一遍，还在概览上挂一条永远消不掉的横幅。
+  // 注意：saveConfig 之后必须让 host 重新读一次配置，否则它内存里还是启动时那份，
+  // 测的就不是「恢复出厂后重填」而是「启动时那次」。走一次 /config 落盘再起 host 不现实，
+  // 所以这里直接把 botName 塞进 DEFAULTS 副本 —— botName 不是身份相关字段，
+  // 存档在 boot 之前就已经在了。
+  writeRaw({ ...DEFAULTS, botName: '海棠', enabled: false })
+  const { createFakeHost } = await import('./fake-host.js')
+  const host = createFakeHost({ replyText: 'ok' })
+  const mod = await import('../src/host.js?boot=3')
+  const dispose = mod.apply(host.ctx)
+  await new Promise((r) => setTimeout(r, 100))
+
+  const blank = readRaw()
+  ok(!blank.botId, '恢复出厂后 botId 是空的')
+  ok(blank.botName === '海棠', '（准备）名字在配置里')
+
+  const r = await host.callRoute('/wecom-bot/api/connect', { botId: 'aibSAME' })
+  const raw = readRaw()
+  ok(raw.botId === 'aibSAME', 'botId 填进去了')
+  ok(raw.identityOf === 'aibSAME', '同时记下这是哪台机器人')
+  ok(!r?.switched, '不算换机器人（没有上一台可换）')
+  ok(raw.lastIdentitySwitch === undefined, '不留「换过机器人」的记录')
+  ok(raw.botName === '海棠', '用户填的名字没被清掉')
+
+  const st = await host.callRoute('/wecom-bot/api/state', {})
+  ok(st?.identitySwitch === undefined, '面板不会冒出「换过机器人」卡片')
 
   dispose?.()
   host.dispose?.()
@@ -274,6 +312,50 @@ console.log('\n⑦ 换机器人时清掉上一台的数据')
   ok(!readOr('sessions.json').includes('old-guy'), '会话映射被清空')
   ok(!readOr('watermarks.json').includes('old-guy'), '补拉水位被清空')
   ok(!readOr('usage.json').includes('old-guy'), '用量记录被清空')
+
+  dispose?.()
+  host.dispose?.()
+  try { host.server?.close?.() } catch {}
+}
+
+// ------------------------------------- ⑧ 第一个管理员自动是主人（走真实路由）
+// 真机上的症状：全新装完，面板「加管理员」填完点添加，人进去了但 role 是 admin，
+// owner 一个都没有 —— 主人档位的工具（碰本机文件、开浏览器、发文件）谁也拿不到，
+// 而界面上看着一切正常。
+// 根因：addAdmin 里写的是 `body.role === 'owner' && 还没有主人`，要求调用方**显式点名**，
+// 而面板那张卡和引导向导都不传 role（它们的文案还写着「第一个是主人档」）。
+// 这里钉死契约：**谁先来谁是主人**，不看调用方传没传 role。
+console.log('\n⑧ 第一个管理员自动是主人')
+{
+  writeRaw({ ...DEFAULTS, enabled: false, admins: [], allow: { users: [], groups: [] } })
+  const { createFakeHost } = await import('./fake-host.js')
+  const host = createFakeHost({ replyText: 'ok' })
+  const mod = await import('../src/host.js?boot=4')
+  const dispose = mod.apply(host.ctx)
+  await new Promise((r) => setTimeout(r, 100))
+
+  // 面板「加管理员」和引导向导发的就是这个体：只有 userid 和 name，没有 role
+  const first = await host.callRoute('/wecom-bot/api/admin/add', { userid: 'u-first', name: '第一个' })
+  ok(first?.ok === true, '加第一个人成功')
+  ok(first?.config?.admins?.[0]?.role === 'owner', '第一个人自动成为主人（调用方没传 role）', JSON.stringify(first?.config?.admins))
+  ok(readRaw().admins?.[0]?.role === 'owner', '落盘也是主人')
+
+  const second = await host.callRoute('/wecom-bot/api/admin/add', { userid: 'u-second', name: '第二个' })
+  const roles = (readRaw().admins || []).map((a) => `${a.userid}:${a.role}`)
+  ok(second?.config?.admins?.find((a) => a.userid === 'u-second')?.role === 'admin', '第二个人是普通管理员', roles.join(','))
+  ok(readRaw().admins.filter((a) => a.role === 'owner').length === 1, '主人还是只有一个', roles.join(','))
+
+  // 显式传 role:'owner' 也不能绕过「已经有主人」—— 升主人只能走 /admin/update，
+  // 那里负责把原来的主人降级。否则会冒出两个主人，而 isOwner 只认第一个。
+  await host.callRoute('/wecom-bot/api/admin/add', { userid: 'u-third', name: '第三个', role: 'owner' })
+  const roles2 = (readRaw().admins || []).map((a) => `${a.userid}:${a.role}`)
+  ok(readRaw().admins.filter((a) => a.role === 'owner').length === 1, '已经有主人时，新人传 role=owner 也不会变主人', roles2.join(','))
+
+  // 删掉主人之后再加人：又该是主人了（不然就永远没人能拿到主人档位）
+  await host.callRoute('/wecom-bot/api/admin/remove', { userid: 'u-first' })
+  ok(readRaw().admins.every((a) => a.role !== 'owner'), '删完确实没有主人')
+  const again = await host.callRoute('/wecom-bot/api/admin/add', { userid: 'u-fourth', name: '第四个' })
+  ok(again?.config?.admins?.find((a) => a.userid === 'u-fourth')?.role === 'owner', '没有主人时，下一个加进来的补上主人', JSON.stringify(again?.config?.admins?.map((a) => a.userid + ':' + a.role)))
 
   dispose?.()
   host.dispose?.()

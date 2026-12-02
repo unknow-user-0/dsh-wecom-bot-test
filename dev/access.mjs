@@ -51,7 +51,7 @@ ok('不在白名单的群拦下', !checkAccess(cfg, grp('grp_other')).allowed)
 
 console.log('\n② 拿到哪一档（这一档决定能不能碰本机文件）')
 ok('主人 → owner', checkAccess(cfg, dm('u_owner')).level === 'owner', checkAccess(cfg, dm('u_owner')).level)
-ok('普通管理员 → 只有 social', checkAccess(cfg, dm('u_admin')).level === 'social', checkAccess(cfg, dm('u_admin')).level)
+ok('普通管理员 → admin 档（不是 owner，也不是 social）', checkAccess(cfg, dm('u_admin')).level === 'admin', checkAccess(cfg, dm('u_admin')).level)
 ok('白名单成员 → social', checkAccess(cfg, dm('u_guest')).level === 'social')
 ok('群里 → social，哪怕说话的是主人', checkAccess(cfg, { kind: 'group', chatId: 'grp_ok', userId: 'u_owner' }).level === 'social')
 
@@ -59,7 +59,7 @@ console.log('\n③ 开放模式不降标准')
 const open = { ...cfg, accessMode: 'open' }
 ok('开放模式下陌生人也能聊', checkAccess(open, dm('u_stranger')).allowed)
 ok('开放模式下陌生人只有 social', checkAccess(open, dm('u_stranger')).level === 'social')
-ok('开放模式下管理员仍然只有 social', checkAccess(open, dm('u_admin')).level === 'social')
+ok('开放模式下管理员仍然是 admin 档（不会因为开放就降级或升级）', checkAccess(open, dm('u_admin')).level === 'admin', checkAccess(open, dm('u_admin')).level)
 ok('开放模式下主人仍是 owner', checkAccess(open, dm('u_owner')).level === 'owner')
 
 console.log('\n④ 建会话时用的档位必须跟准入判断一致')

@@ -27,7 +27,9 @@ const ok = (name, cond, detail) => {
   if (cond) { pass += 1; console.log('  ✅', name) }
   else { fail += 1; console.log('  ❌', name, detail === undefined ? '' : `→ ${detail}`) }
 }
-const disk = () => (existsSync(MEM) ? JSON.parse(readFileSync(MEM, 'utf8')) : null)
+const disk = () => {
+  try { return m.snapshot() } catch { return null }
+}
 
 // ---------------------------------------------------------------- ①
 console.log('\n① 数据层：同一个人换了会话还认得出，别人的记忆不漏')

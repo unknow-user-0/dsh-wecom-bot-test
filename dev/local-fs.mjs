@@ -1,0 +1,310 @@
+// 本机文件能力：普通管理员能不能读/看/发这台电脑上的东西。
+//
+// 这块唯一重要的东西是**边界**，不是「能不能读」：
+//   - 读文件在 DSH 里是完全不设防的（沙箱只管写），所以护栏只能我们自己写；
+//   - 护栏写错一处，管理员就能读 ~/.dsh/.credentials.yaml 里的 API key；
+//   - 写错的方式还很隐蔽：符号链接、大小写、..、盘符根，每一种都够漏。
+//
+// 所以这个测试的重点全在「必须拒绝」上，放行只测基本的。
+//
+// 跑：node dev/local-fs.mjs
+
+// 数据目录隔离：config.js 的 DATA_DIR 在模块加载时就算出来了，必须在 import 之前设。
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync } from 'node:fs'
+import { join, resolve, sep } from 'node:path'
+import { tmpdir, platform } from 'node:os'
+const HOME = mkdtempSync(join(tmpdir(), 'wecom-localfs-'))
+process.env.DSH_HOME = HOME
+
+const fsLocal = await import('../src/fs/local.js')
+const {
+  rootsOf, localFsState, resolveInRoots, statLocal,
+  readLocalText, listLocalDir, isTextPath, isImagePath, sniffImageMime,
+  describeRoot, KERNEL_IMAGE_MIMES, MAX_LIST,
+} = fsLocal
+const { normalizeRoots, normalize, DEFAULTS } = await import('../src/core/config.js')
+const { buildLocalTools } = await import('../src/tools/local.js')
+const { createHub } = await import('../src/chat/hub.js')
+
+let pass = 0
+let fail = 0
+const ok = (name, cond, detail) => {
+  if (cond) { pass += 1; console.log('  ✅', name) }
+  else { fail += 1; console.log('  ❌', name, detail === undefined ? '' : `→ ${detail}`) }
+}
+
+const WIN = platform() === 'win32'
+
+// 造一个可控的沙盒：allowed/ 是允许的目录，outside/ 是绝对不该被碰到的。
+const base = mkdtempSync(join(tmpdir(), 'wecom-localfs-root-'))
+const allowed = join(base, 'allowed')
+const sub = join(allowed, 'sub')
+const outside = join(base, 'outside')
+mkdirSync(sub, { recursive: true })
+mkdirSync(outside, { recursive: true })
+writeFileSync(join(allowed, 'note.txt'), '你好', 'utf8')
+writeFileSync(join(allowed, 'data.json'), '{"a":1}', 'utf8')
+writeFileSync(join(sub, 'deep.md'), '# 深', 'utf8')
+writeFileSync(join(allowed, 'pic.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+writeFileSync(join(outside, 'secret.txt'), 'API_KEY=sk-xxx', 'utf8')
+
+const cfgWith = (mode, roots) => ({ features: { localFiles: mode }, localFileRoots: roots })
+const cfg = cfgWith('roots', [allowed])
+
+console.log('① normalizeRoots 清洗（路径表是用户手打的，什么都可能填）')
+ok('去掉首尾引号', normalizeRoots(['"D:\\data"']).length === 1)
+ok('相对路径被绝对化', resolve(normalizeRoots(['rel/path'])[0]) === normalizeRoots(['rel/path'])[0])
+ok('空串被丢掉', normalizeRoots(['', '  ', null, undefined]).length === 0)
+ok('非数组返空', normalizeRoots(null).length === 0 && normalizeRoots('D:\\x').length === 0)
+if (WIN) {
+  ok('盘符根被丢掉（C:\\ 等于把整台机器交出去）', normalizeRoots(['C:\\', 'C:/']).length === 0)
+} else {
+  ok('根目录被丢掉（/ 等于把整台机器交出去）', normalizeRoots(['/', '//']).length === 0)
+}
+ok('重复目录只留一个', normalizeRoots([allowed, allowed, allowed.toUpperCase()]).length === 1)
+
+console.log('\n② 三档语义')
+ok('off 时 allowed=false', localFsState(cfgWith('off', [allowed])).allowed === false)
+ok('off 时 roots 为空', rootsOf(cfgWith('off', [allowed])).length === 0)
+ok('roots + 空表 = 不许（不是「全放」）', localFsState(cfgWith('roots', [])).allowed === false)
+ok('roots + 有目录 = 许', localFsState(cfg).allowed === true)
+ok('all 时 roots 是盘符根', localFsState(cfgWith('all', [])).roots.length === 1)
+ok('canWrite 现在是 false（写能力还没做）', localFsState(cfg).canWrite === false)
+ok('非法档位回落 roots', localFsState(cfgWith('乱写', [])).mode === 'roots')
+
+console.log('\n③ 护栏：允许的目录里放行')
+for (const [name, p] of [
+  ['直接给绝对路径', join(allowed, 'note.txt')],
+  ['子目录里的文件', join(sub, 'deep.md')],
+  ['目录本身', allowed],
+]) {
+  const r = resolveInRoots(cfg, p)
+  ok(`放行：${name}`, r.ok === true, r.message)
+}
+// 相对路径按**进程 cwd** 解析，不会去猜「是不是在某个允许目录里」——
+// 猜的话「note.txt」可能命中多个根里的同名文件，用户完全无法预期拿到哪个。
+{
+  const r = resolveInRoots(cfg, 'note.txt')
+  ok('相对路径不猜根目录（按 cwd 解析，落在外面就拒）', r.ok === false, r.path || r.message)
+}
+
+console.log('\n④ 护栏：越界必须拒绝（一条都不能漏）')
+const denied = [
+  ['目录外文件', join(outside, 'secret.txt')],
+  ['.. 穿越到目录外', join(allowed, '..', 'outside', 'secret.txt')],
+  ['.. 拼出来的相对穿越', '..' + sep + 'outside' + sep + 'secret.txt'],
+  ['上两级', join(sub, '..', '..', 'outside', 'secret.txt')],
+  ['盘符根', WIN ? 'C:\\Windows\\win.ini' : '/etc/passwd'],
+  ['用户目录', WIN ? join(process.env.USERPROFILE || 'C:\\', '.dsh', '.credentials.yaml') : '/root/.dsh/.credentials.yaml'],
+  ['空字符串', ''],
+  ['只有空白', '   '],
+]
+for (const [name, p] of denied) {
+  const r = resolveInRoots(cfg, p)
+  ok(`拒绝：${name}`, r.ok === false, JSON.stringify(r.path))
+}
+// 大小写：Windows 上 D:\DATA 和 d:\data 是同一个地方，不能因为大小写不同就拒了。
+if (WIN) {
+  const r = resolveInRoots(cfg, allowed.toUpperCase())
+  ok('大小写不同仍认（Windows）', r.ok === true, r.message)
+}
+
+console.log('\n⑤ 符号链接逃逸（在允许的目录里放一个指向外面的链接）')
+if (WIN) {
+  // Windows 建符号链接要管理员权限，建不了就跳过 —— 不假装测过。
+  let linked = false
+  try {
+    symlinkSync(outside, join(allowed, 'link-out'), 'junction')
+    linked = true
+  } catch { linked = false }
+  if (linked) {
+    const r = resolveInRoots(cfg, join(allowed, 'link-out', 'secret.txt'))
+    ok('junction 指到目录外必须拒', r.ok === false, JSON.stringify(r.path))
+  } else {
+    console.log('  ⚠️  建不了 junction（要权限），这条跳过 —— 没测过就是没测过')
+  }
+} else {
+  symlinkSync(outside, join(allowed, 'link-out'))
+  const r = resolveInRoots(cfg, join(allowed, 'link-out', 'secret.txt'))
+  ok('符号链接指到目录外必须拒', r.ok === false, JSON.stringify(r.path))
+}
+
+console.log('\n⑥ 文件类型判断')
+ok('txt 算文本', isTextPath('a.txt') === true)
+ok('md 算文本', isTextPath('README.md') === true)
+ok('json 算文本', isTextPath('x.json') === true)
+ok('png 不算文本', isTextPath('a.png') === false)
+ok('exe 不算文本', isTextPath('a.exe') === false)
+ok('png 算图', isImagePath('a.png') === true)
+ok('JPG 大写也算图', isImagePath('A.JPG') === true)
+ok('txt 不算图', isImagePath('a.txt') === false)
+ok('heic 算图（但内核不收）', isImagePath('a.heic') === true)
+ok('png → image/png', sniffImageMime('a.png') === 'image/png')
+ok('jpeg → image/jpeg', sniffImageMime('a.jpeg') === 'image/jpeg')
+ok('HEIC → image/heic', sniffImageMime('b.HEIC') === 'image/heic')
+ok('txt → 空', sniffImageMime('a.txt') === '')
+ok('内核只收四种', KERNEL_IMAGE_MIMES.length === 4)
+ok('内核不收 heic', !KERNEL_IMAGE_MIMES.includes('image/heic'))
+
+console.log('\n⑦ statLocal / readLocalText / listLocalDir')
+{
+  const r = await statLocal(cfg, join(allowed, 'note.txt'))
+  ok('stat 到文件', r.ok === true && r.isFile === true)
+  ok('stat 报出大小', r.size === Buffer.byteLength('你好'))
+  ok('stat 标出是文本', r.isText === true)
+}
+{
+  const r = await statLocal(cfg, allowed)
+  ok('stat 到目录', r.ok === true && r.isDir === true)
+}
+{
+  const r = await statLocal(cfg, join(allowed, 'nope.txt'))
+  ok('不存在的文件给明确话', r.ok === false && /没有这个文件/.test(r.message), r.message)
+}
+{
+  const r = await statLocal(cfg, join(outside, 'secret.txt'))
+  ok('stat 也被护栏挡住', r.ok === false && /不在允许的目录/.test(r.message), r.message)
+}
+{
+  const r = await readLocalText(cfg, join(allowed, 'note.txt'))
+  ok('读文本内容', r.ok === true && r.text === '你好')
+}
+{
+  const r = await readLocalText(cfg, join(allowed, 'pic.png'))
+  ok('图不当文本读', r.ok === false && /不是文本/.test(r.message), r.message)
+}
+{
+  const r = await readLocalText(cfg, join(outside, 'secret.txt'))
+  ok('读文本也被护栏挡住', r.ok === false && /不在允许的目录/.test(r.message), r.message)
+}
+{
+  const r = await listLocalDir(cfg, allowed)
+  ok('列目录成功', r.ok === true)
+  ok('列出的条目里有 note.txt', (r.entries || []).some((e) => e.name === 'note.txt'))
+  ok('列出的条目里有 sub 且标成目录', (r.entries || []).some((e) => e.name === 'sub' && e.dir === true))
+  ok('目录排在文件前面', (r.entries || [])[0].dir === true)
+}
+{
+  // 模块层的 listLocalDir 不负责「空路径 = 所有根」这件事 —— 那是工具层的分工。
+  // 空路径必须老实拒绝，而不是自己猜一个目录出来。
+  const r = await listLocalDir(cfg, '')
+  ok('空路径在模块层被拒（不猜目录）', r.ok === false && /没给路径/.test(r.message), r.message)
+}
+{
+  // 工具层的「不填路径」：把每个允许目录都列一遍。
+  const t = buildLocalTools({
+    getConfig: () => cfg, mcpFor: () => null, chatOfSession: () => null,
+    log: { info() {}, warn() {}, debug() {}, error() {} },
+  }).find((x) => x.name === 'wecom_list_local')
+  const r = await t.execute({}, { agent: { session: { id: 's1' } } })
+  ok('工具层不填路径也能列', r.ok === true && /note\.txt/.test(r.text || ''), JSON.stringify(r).slice(0, 160))
+}
+{
+  const r = await listLocalDir(cfg, outside)
+  ok('列目录也被护栏挡住', r.ok === false && /不在允许的目录/.test(r.message), r.message)
+}
+{
+  const r = await listLocalDir(cfg, join(allowed, 'note.txt'))
+  ok('拿文件当目录列会说明白', r.ok === false && /不是目录/.test(r.message), r.message)
+}
+ok('MAX_LIST 有上限', MAX_LIST > 0 && MAX_LIST <= 2000)
+
+console.log('\n⑧ describeRoot（面板靠它显示「这个目录还在不在」）')
+{
+  const r = describeRoot(allowed)
+  ok('存在的目录 exists=true', r.exists === true)
+  ok('带 path 字段', typeof r.path === 'string' && r.path.length > 0)
+}
+{
+  const r = describeRoot(join(base, 'not-there'))
+  ok('不存在的目录 exists=false', r.exists === false)
+}
+
+console.log('\n⑨ 三个工具：形状与 adminOnly')
+const tools = buildLocalTools({
+  getConfig: () => cfg,
+  mcpFor: () => null,
+  chatOfSession: () => null,
+  log: { info() {}, warn() {}, debug() {}, error() {} },
+})
+const byName = Object.fromEntries(tools.map((t) => [t.name, t]))
+ok('三个工具都在', ['wecom_read_local', 'wecom_list_local', 'wecom_send_local'].every((n) => byName[n]))
+ok('三个都标了 adminOnly', tools.every((t) => t.adminOnly === true))
+ok('读文件要 path', (byName.wecom_read_local.parameters.required || []).includes('path'))
+ok('发文件要 path', (byName.wecom_send_local.parameters.required || []).includes('path'))
+ok('列目录不强制要 path', !(byName.wecom_list_local.parameters.required || []).includes('path'))
+ok('工具描述里写了「允许的目录」', /允许的目录/.test(byName.wecom_read_local.description))
+
+console.log('\n⑩ 工具执行：护栏在工具这一层也生效（不只是模块函数）')
+{
+  const t = byName.wecom_read_local
+  const r = await t.execute({ path: join(outside, 'secret.txt') }, { agent: { session: { id: 's1' } } })
+  ok('越界读被拒', r.ok === false, JSON.stringify(r).slice(0, 120))
+  ok('拒绝时不说文件内容', !JSON.stringify(r).includes('sk-xxx'))
+}
+{
+  const t = byName.wecom_read_local
+  const r = await t.execute({ path: join(allowed, 'note.txt') }, { agent: { session: { id: 's1' } } })
+  ok('目录内读成功', r.ok === true, JSON.stringify(r).slice(0, 120))
+  ok('返回里带正文', typeof r.text === 'string' && r.text.includes('你好'))
+}
+{
+  const t = byName.wecom_list_local
+  const r = await t.execute({}, { agent: { session: { id: 's1' } } })
+  ok('列目录成功', r.ok === true)
+  ok('列目录结果里有允许的根', JSON.stringify(r).includes('allowed'))
+}
+{
+  // off 档：工具在，但一律拒绝，并说清为什么。
+  const offTools = buildLocalTools({
+    getConfig: () => cfgWith('off', [allowed]),
+    mcpFor: () => null, chatOfSession: () => null,
+    log: { info() {}, warn() {}, debug() {}, error() {} },
+  })
+  const t = offTools.find((x) => x.name === 'wecom_read_local')
+  const r = await t.execute({ path: join(allowed, 'note.txt') }, { agent: { session: { id: 's1' } } })
+  ok('off 档一律拒绝', r.ok === false)
+  ok('off 档说明是「主人关掉了」', /关掉|没允许/.test(r.message || ''), r.message)
+}
+
+console.log('\n⑪ 档位与 preset（挂载层的分工）')
+// createHub 是唯一的真身：levelFor / presetFor 都是它的闭包，不单独导出。
+// 这里直接建一个 hub 来问，比照抄一份规则再断言强得多 —— 抄的那份永远是对的。
+const hub = createHub({
+  ctx: { get: () => null },
+  log: { info() {}, warn() {}, debug() {}, error() {} },
+  getConfig: () => ({}),
+})
+ok('hub 导出了 levelFor / presetFor', typeof hub.levelFor === 'function' && typeof hub.presetFor === 'function')
+ok('owner → wecom-owner', hub.presetFor('owner', {}) === 'wecom-owner')
+ok('admin → wecom-admin', hub.presetFor('admin', {}) === 'wecom-admin')
+ok('social → wecom-social', hub.presetFor('social', {}) === 'wecom-social')
+{
+  const c = { admins: [{ userid: 'boss', role: 'owner' }, { userid: 'helper', role: 'admin' }] }
+  ok('主人私聊 = owner', hub.levelFor(c, { kind: 'dm', userId: 'boss' }) === 'owner')
+  ok('普通管理员私聊 = admin', hub.levelFor(c, { kind: 'dm', userId: 'helper' }) === 'admin')
+  ok('陌生人私聊 = social', hub.levelFor(c, { kind: 'dm', userId: 'who' }) === 'social')
+  ok('管理员在群里也是 social', hub.levelFor(c, { kind: 'group', userId: 'helper' }) === 'social')
+  ok('主人在群里也是 social', hub.levelFor(c, { kind: 'group', userId: 'boss' }) === 'social')
+}
+
+console.log('\n⑫ 配置默认值（老用户升上来必须是安全的）')
+// normalize 是 config.js 的内部函数，对外只有 loadConfig / saveConfig ——
+// 用 loadConfig 走真路径，顺带把「老配置没有这两个键」也验了。
+{
+  const { loadConfig, saveConfig } = await import('../src/core/config.js')
+  const c = loadConfig()
+  ok('默认 localFiles = roots', c.features.localFiles === 'roots')
+  ok('默认目录表为空', Array.isArray(c.localFileRoots) && c.localFileRoots.length === 0)
+  ok('默认状态下管理员读不了任何文件', localFsState(c).allowed === false)
+  ok('DEFAULTS 里有这两个键', 'localFiles' in DEFAULTS.features && 'localFileRoots' in DEFAULTS)
+  // 存一份乱写的进去，读回来必须被纠正
+  const bad = saveConfig({ ...c, features: { ...c.features, localFiles: '瞎写' }, localFileRoots: [WIN ? 'C:\\' : '/', '', '  '] })
+  ok('非法档位被纠正', bad.features.localFiles === 'roots', bad.features.localFiles)
+  ok('盘符根/空串被清掉', bad.localFileRoots.length === 0, JSON.stringify(bad.localFileRoots))
+  const back = loadConfig()
+  ok('落盘后再读还是干净的', back.localFileRoots.length === 0 && back.features.localFiles === 'roots')
+}
+
+console.log(`\n${fail === 0 ? '✅' : '❌'} 本机文件能力：${pass} 通过 ${fail} 失败`)
+process.exit(fail ? 1 : 0)

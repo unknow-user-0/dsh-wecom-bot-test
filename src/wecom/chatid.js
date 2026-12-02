@@ -255,7 +255,7 @@ export async function anchorChatId({ plain, at, mcpFor, log: logRaw } = {}) {
 
   const msg = await mcpFor?.('msg')
   if (!msg) {
-    log('warn', '会话 ID 对不上，但没配 MCP 的 msg 服务，没法算出真实会话 ID。去面板「用户 → 配置 MCP」把 msg 填上。')
+    log('warn', '会话 ID 对不上，但没配 MCP 的 msg 服务，没法算出真实会话 ID。去面板「用户 → 个人配置」把 msg 填上。')
     return ''
   }
 

@@ -90,6 +90,45 @@ window.__ModuleLoader__.load({
       if (s < 86400) return Math.floor(s / 3600) + ' 小时前'
       return new Date(t).toLocaleDateString()
     }
+    // 「几点整理」这个框和别的输入框不一样：它是「写一半也算数」的。
+    //
+    // 用户敲 "9" 的时候，那还不是一个时间点 —— 但他马上会敲 ":" 和 "00"。
+    // 以前这里每次按键都往配置里塞一次，而配置清洗只认 HH:MM，
+    // 于是 "9" 被丢掉、框里立刻弹回 "17:00" —— 手还没离开键盘，
+    // 自己刚敲的字就被换掉了，这在用户看来就是「输不进去」。
+    // 现在框里显示的是「正在写的草稿」，只有写成一个真时间点（或离开焦点）才落库。
+    //
+    // 默认整理时间放在一个常量里：原来 '17:00' 这个字面量散在 client.js 三处、
+    // config.js 两处、consolidate.js 两处、测试桩一处，改个默认值得挨个找。
+    const DEFAULT_DISTILL_TIME = '16:00'
+    const timeListText = (list) => (Array.isArray(list) && list.length ? list.join(',') : DEFAULT_DISTILL_TIME)
+    const parseTimeList = (raw) => String(raw || '')
+      .split(/[,，\s]+/)
+      .map((t) => t.trim())
+      .map((t) => {
+        // 容许只写小时（9 → 09:00）、写 9:3 也认；其余一律当无效丢掉
+        const m = /^(\d{1,2})(?::(\d{1,2}))?$/.exec(t)
+        if (!m) return ''
+        const hh = Number(m[1])
+        const mm = m[2] === undefined ? 0 : Number(m[2])
+        if (!(hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59)) return ''
+        return String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0')
+      })
+      .filter(Boolean)
+    const timeListOk = (raw) => parseTimeList(raw).length > 0
+
+    // 秒数框的三种状态：空 / 正在写 / 写完了。空串必须被当成「正在写」，
+    // 否则用户按退格清空的那一刻就被默认值填回去，永远删不掉原来的数字。
+    const secOk = (raw) => /^\d{1,6}$/.test(String(raw || '').trim())
+    const clampSec = (raw, min, max, fallback) => {
+      const n = Math.round(Number(String(raw || '').trim()))
+      if (!Number.isFinite(n)) return fallback
+      return Math.max(min, Math.min(max, n))
+    }
+    // 还在敲的时候不该报错：「9」「9:」「9:3」都是合法过程，不是错误。
+    // 只有出现了压根不属于时间的字符（字母之类）才值得提醒 —— 那才是真写错了。
+    const timeListPending = (raw) => /^[0-9:\s,，]*$/.test(String(raw || ''))
+
     const numText = (n) => {
       const v = Number(n) || 0
       if (v >= 1e8) return (v / 1e8).toFixed(v % 1e8 ? 1 : 0) + ' 亿'
@@ -178,7 +217,6 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
 .wb-tag.err{background:rgba(207,34,46,.10);border-color:rgba(207,34,46,.24);color:var(--wb-err)}
 .wb-tag.brand{background:var(--wb-tint);border-color:var(--wb-tint-2);color:var(--wb-deep)}
 .wb-muted{color:var(--wb-sub)}.wb-dim{color:var(--wb-dim)}.wb-small{font-size:12px}.wb-err{color:var(--wb-err)}
-.wb-note{margin:0;padding:9px 11px;border-radius:9px;border:1px solid var(--wb-warn);background:rgba(191,135,0,.08);color:var(--wb-warn);font-size:12px;line-height:1.7}
 .wb-tipwrap{position:relative;display:inline-flex;align-items:center;vertical-align:middle}
 .wb-tipbtn{flex:none;display:inline-grid;place-items:center;width:15px;height:15px;margin-left:5px;padding:0;border-radius:50%;border:1px solid var(--wb-line-2);background:transparent;color:var(--wb-dim);cursor:pointer;line-height:1;transition:color .15s,border-color .15s}
 .wb-tipbtn:hover,.wb-tipwrap.open .wb-tipbtn{color:var(--wb-brand);border-color:var(--wb-brand)}
@@ -399,7 +437,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
           'merge.enabled', 'merge.waitSec', 'merge.maxSec', 'merge.groupWaitSec', 'merge.groupMaxSec'],
         self: ['persona', 'botName', 'features.memory', 'memory.autoDistill', 'memory.mode',
           'memory.distillTimes', 'memory.flexIdleSec', 'memory.flexMinGapSec'],
-        features: ['features.browser', 'features.sendFileToUser', 'history',
+        features: ['features.browser', 'features.sendFileToUser', 'features.localFiles', 'localFileRoots', 'history',
           'merge.placeholder', 'merge.placeholderOn', 'merge.placeholderImage', 'merge.placeholderImageOn'],
       }
       const at = (obj, path) => path.split('.').reduce((v, k) => (v == null ? v : v[k]), obj)
@@ -476,6 +514,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
     function UsersTab(P) {
       return h('div', { className: 'wb-page' },
         h(Admins, P),
+        h(People, P),
         h(Access, P))
     }
 
@@ -485,18 +524,120 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
     function SelfTab(P) {
       return h('div', { className: 'wb-page' },
         h(Persona, P),
-        h(Memory, P))
+        h(Memory, P),
+        h(DangerZone, P))
+    }
+
+    // ---------------- 一键重置 ----------------
+    /**
+     * 最底下那块「清数据」。
+     *
+     * 为什么放在最底下、还要输入确认词：
+     *   这个操作不可撤销，而且它清的东西用户看不见体积（浏览器登录态 1.5 GB、
+     *   记忆只有 8 KB，但后者对用户更贵）。放最下面 + 先看清单 + 手打确认词，
+     *   是把「冷静一下」这道工序做进界面里。
+     *
+     * 为什么两档不合并成一个按钮：
+     *   ①「它不记得我了」和 ②「我要重新装一遍」是两种完全不同的意图。
+     *   合成一个，误点的代价就是重走引导向导、重配 MCP、重登 B 站。
+     */
+    function DangerZone({ toast, reload }) {
+      const [tier, setTier] = useState('chat')
+      const [plan, setPlan] = useState(null)
+      const [size, setSize] = useState(null)
+      const [confirm, setConfirm] = useState('')
+      const [busy, setBusy] = useState(false)
+
+      const TIERS = [
+        { id: 'chat', label: '清对话数据', hint: '清掉它聊出来的东西：记忆、技能、聊天流水、进出记录、会话映射、待加名单、用量、入站附件。凭据、管理员、白名单、人格、开关都不动。' },
+        { id: 'factory', label: '恢复出厂设置', hint: '等于刚装好：上面那些全清，再加配置文件、机器人 secret、所有 MCP 凭据、浏览器登录态、下载的视频、自定义人格、预回复图。清完要重新走一遍引导向导。' },
+      ]
+      const cur = TIERS.find((t) => t.id === tier)
+
+      const loadPlan = useCallback(async (which) => {
+        const r = await get('/reset/plan?tier=' + encodeURIComponent(which))
+        if (r?.ok) setPlan(r)
+        else toast(r?.message || '读不到清单', 'err')
+      }, [toast])
+
+      useEffect(() => { void loadPlan('chat') }, [loadPlan])
+      useEffect(() => { void get('/reset/size').then((r) => r?.ok && setSize(r)) }, [])
+
+      const switchTier = (id) => { setTier(id); setConfirm(''); void loadPlan(id) }
+
+      const run = async () => {
+        if (confirm.trim() !== cur.label) { toast('确认框里要把「' + cur.label + '」四个字写上', 'err'); return }
+        setBusy(true)
+        const r = await post('/reset/run', { tier, confirm: confirm.trim() })
+        setBusy(false)
+        toast(r?.message || (r?.ok ? '清完了' : '没清成'), r?.ok ? 'ok' : 'err')
+        if (r?.failed?.length) toast('没清掉的：' + r.failed.join('；'), 'err')
+        setConfirm('')
+        void loadPlan(tier)
+        void get('/reset/size').then((x) => x?.ok && setSize(x))
+        if (r?.ok && tier === 'factory') {
+          toast('已恢复出厂设置，需要重启插件并重新走一遍引导向导', 'ok')
+          void (reload && reload())
+        } else if (r?.ok) {
+          // 会话映射/记忆这些清完之后，页面上还挂着旧数据，得让它重读一遍
+          void (reload && reload())
+        }
+      }
+
+      const rows = (plan?.items || []).map((it) =>
+        h('div', { key: it.key, className: 'wb-between', style: { padding: '5px 0', borderBottom: '1px solid var(--wb-line)' } },
+          h('span', null, it.label),
+          h('span', { className: 'wb-dim wb-small' }, it.files + ' 个文件 · ' + it.size)))
+
+      return h(Card, {
+        title: '清数据',
+        hint: '这里的操作不可撤销，点了就没了。上面那档只清「聊出来的东西」，配置和凭据都留着；下面那档等于重新装一遍。',
+      },
+        h('div', { style: { display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' } },
+          TIERS.map((t) => h(Btn, {
+            key: t.id, sm: true, kind: tier === t.id ? 'primary' : 'ghost',
+            onClick: () => switchTier(t.id),
+          }, t.label))),
+        h('p', { className: 'wb-hint', style: { marginTop: 0 } }, cur.hint),
+
+        plan ? h('div', { style: { marginBottom: 10 } },
+          h('div', { className: 'wb-dim wb-small', style: { marginBottom: 6 } },
+            plan.items.length
+              ? '将清掉 ' + plan.items.length + ' 项，共 ' + plan.totalFiles + ' 个文件 · ' + plan.totalSize
+              : '这一档现在没有可清的东西（目录是空的）'),
+          rows,
+          plan.keep && plan.keep.length
+            ? h('div', { className: 'wb-dim wb-small', style: { marginTop: 8 } },
+              '不会动：' + plan.keep.map((k) => k.label).join('、'))
+            : null)
+          : h('div', { className: 'wb-dim wb-small', style: { marginBottom: 10 } }, '正在读清单…'),
+
+        size && size.bytes
+          ? h('div', { className: 'wb-dim wb-small', style: { marginBottom: 10 } },
+            '数据目录现在一共 ' + size.size + '（' + size.files + ' 个文件）')
+          : null,
+
+        h(Field, { label: '确认', tip: '把「' + cur.label + '」写进去才能点。这个操作不可撤销。' },
+          h('input', {
+            className: 'wb-input', value: confirm, placeholder: cur.label,
+            onInput: (e) => setConfirm(e.target.value),
+          })),
+
+        h('div', { style: { display: 'flex', gap: 8, marginTop: 10 } },
+          h(Btn, {
+            kind: 'danger', disabled: busy || confirm.trim() !== cur.label,
+            onClick: () => void run(),
+          }, busy ? '正在清…' : cur.label),
+          h(Btn, { kind: 'ghost', sm: true, onClick: () => { setConfirm(''); void loadPlan(tier) } }, '重新读清单')))
     }
 
     // ---------------- 概览 ----------------
     function Overview({ st, cfg, setWizard }) {
       return h('div', { className: 'wb-sect' },
-        // 换过机器人：必须显眼地说一次。不然用户看到管理员和白名单全空，
-        // 只会以为「配置丢了」，然后在旧配置上瞎找。
-        st.identitySwitch ? h(Card, { title: '换过机器人' },
-          h('p', { className: 'wb-hint', style: { margin: 0 } }, st.identitySwitch.text),
-          h('div', { className: 'wb-row', style: { marginTop: 12 } },
-            h(Btn, { kind: 'primary', onClick: () => setWizard(true) }, '重新加自己'))) : null,
+        // 换过机器人时不在这儿提示：那是一次性事件，做成常驻横幅只会变成
+        // 消不掉的噪音（而且恢复出厂后重填同一台会被误判成换机器人）。
+        // 换完机器人 = admins 被清空，用户页的「现在没有主人」已经把该做的
+        // 引导说清楚了。
         !st.setupDone ? h(Card, { title: '还没配置完', hint: '三步就能聊起来：填 bot_id+secret → 用手机给机器人发条私信拿自己的 userid → 把 userid 填成管理员。' },
           h(Btn, { kind: 'primary', onClick: () => setWizard(true) }, '打开引导向导'))
           : h(Card, { title: '引导向导', hint: '配好了也能再来一遍；只改你填的东西，不会重置已有设置。' },
@@ -640,15 +781,24 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
         }
         toast(r?.message || '连不上', 'err')
       }
+      // 没有主人这件事必须写在脸上。
+      // 之前加管理员时没显式点名 role，第一个管理员落成 admin、owner 一个都没有 ——
+      // 主人档位的工具（碰本机文件、开浏览器）谁也拿不到，而界面上一切正常，
+      // 只有发文件时才会莫名其妙被拦。现在至少能一眼看出来。
+      const hasOwner = cfg.admins.some((a) => a.role === 'owner')
       return h('div', { className: 'wb-sect' },
-        h(Card, { title: '加管理员', hint: 'userid 让本人给机器人发一条私信就能看到（机器人会回他的 ID）。第一个是主人档，会有电脑权限。' },
+        hasOwner ? null : h('div', { className: 'wb-hint', style: { color: '#b45309', marginBottom: 10 } },
+          '现在没有主人。主人档位（碰本机文件、开浏览器、发文件）暂时谁都用不了 —— 在下面任意一行的「配置」里点「设为主人」。'),
+        h(Card, { title: '加管理员', hint: 'userid 让本人给机器人发一条私信就能看到（机器人会回他的 ID）。' + (hasOwner ? '已有主人，新加的是普通管理员（只能聊，碰不了本机）。' : '还没有主人，第一个加进来的会自动成为主人（有电脑权限）。') },
           h('div', { className: 'wb-grid' },
             h(Field, { label: 'userid', tip: '企业内唯一，形如 woFAKEAAAA11…' },
               h('input', { className: 'wb-input wb-mono', value: userid, onChange: (e) => setUserid(e.target.value) })),
             h(Field, { label: '称呼（可选）' },
               h('input', { className: 'wb-input', value: name, onChange: (e) => setName(e.target.value) }))),
           h('div', { className: 'wb-row', style: { marginTop: 12 } }, h(Btn, { kind: 'primary', onClick: () => void add() }, '添加'))),
-        h(Card, { title: '管理员列表（' + cfg.admins.length + '）', hint: '主人档只有一个人。每个管理员可以单独填自己的 MCP 地址 —— 不填就用主人的，都没填就用不了。' },
+        // 标题不再带「（N）」：卡片里每一行都摆着，数一眼就看出来，
+        // 而「（1）」这种写法在中文里更像「第 1 页」或「第 1 个」，反而要愣一下。
+        h(Card, { title: '管理员列表', hint: '主人档只有一个人。每个管理员可以单独填自己的 MCP 地址 —— 不填就用主人的，都没填就用不了。' },
           cfg.admins.length ? h('div', { className: 'wb-list' }, cfg.admins.map((a) => h('div', { key: a.userid, className: 'wb-item', style: { alignItems: 'flex-start', flexDirection: 'column' } },
             h('div', { className: 'wb-row', style: { width: '100%' } },
               h('span', { className: cx('wb-tag', a.role === 'owner' ? 'brand' : 'ok') }, a.role === 'owner' ? '主人' : '管理员'),
@@ -663,7 +813,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
                   setOpen(opening ? a.userid : '')
                   setEdit(opening ? { userid: a.userid, name: a.name || '' } : { userid: '', name: '' })
                 },
-              }, open === a.userid ? '收起' : '配置 MCP'),
+              }, open === a.userid ? '收起' : '个人配置'),
               // 主人那行原来连「移除」都没有，等于「主人删不掉」。
               // 现在两个都能删 —— 删完没有主人是允许的（主人档位的工具暂时没人能用），
               // 比「自动把下一个人提成主人」安全。
@@ -696,6 +846,9 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
                   ? '这是主人档，能碰本机文件、开浏览器。改 userid 时已配的 MCP 地址会一起搬过去。'
                   : '普通管理员只能聊，碰不了本机文件。设成主人会把原来的主人降级（主人只有一个）。'),
               // ---- 配 MCP ----
+              // 按钮叫「个人配置」了，这块得自己站出来说一句「这是 MCP」，
+              // 否则展开后一堆服务标签没头没尾，看不出是配什么的。
+              h('div', { className: 'wb-hint', style: { marginBottom: 8, fontWeight: 600, color: 'var(--wb-text)' } }, 'MCP 服务'),
               h('div', { className: 'wb-row', style: { marginBottom: 8 } },
                 h('div', { className: 'wb-seg' }, (services || []).map((s) => h('button', {
                   key: s.id, type: 'button', className: cx(mcpTab === s.id && 'on'),
@@ -737,6 +890,105 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
     // 白名单条目在面板里长这样：{ userId, name }。userId 是匹配键，不可空；
     // name 只是给人看的备注（陌生人自己发消息时企微会带昵称），删改都不影响准入。
     // 所以下面所有操作都按 userId / chatId 定位，绝不按 name。
+    // ---------------- 人员映射 ----------------
+    // 为什么要有这张卡：
+    //   记忆是按「渠道里的那个 id」分别存文件的（企微一个、将来的 QQ 一个），
+    //   但人的身份是跨渠道的一个 —— 同一个人换了号、或者在两个渠道都用，
+    //   不把两个 id 绑起来，换个号进来它就不认识你了，记忆也不会跟着走。
+    //
+    // 为什么把绑定做成「显式动作」而不是自动猜：
+    //   猜错了等于把两个人的记忆并到一起，是隐私事故。宁可让管理员点两下。
+    function People({ cfg, toast, reload }) {
+      const [rows, setRows] = useState(null)
+      const [stat, setStat] = useState(null)
+      const [onlyMulti, setOnlyMulti] = useState(true)
+      const [aId, setAId] = useState('')
+      const [bId, setBId] = useState('')
+      const [busy, setBusy] = useState(false)
+
+      const load = useCallback(async () => {
+        const r = await get('/people')
+        if (r?.ok) { setRows(r.rows || []); setStat(r.stats || null) }
+        else setRows([])
+      }, [])
+      useEffect(() => { void load() }, [load])
+
+      const bind = async () => {
+        const a = aId.trim()
+        const b = bId.trim()
+        if (!a || !b) return toast('两个 id 都要填', 'err')
+        if (a === b) return toast('填了两个一样的 id', 'err')
+        setBusy(true)
+        const r = await post('/people/bind', { a: { channel: 'wecom', userId: a }, b: { channel: 'wecom', userId: b } })
+        setBusy(false)
+        if (r?.ok) {
+          setRows(r.rows || [])
+          setStat(r.stats || null)
+          setAId('')
+          setBId('')
+          toast('绑好了，这两边从现在起记得的是同一件事', 'ok')
+        } else toast(r?.message || '绑定失败', 'err')
+      }
+
+      const unbind = async (account) => {
+        const r = await post('/people/unbind', { channel: account.channel, userId: account.userId })
+        if (r?.ok) {
+          setRows(r.rows || [])
+          setStat(r.stats || null)
+          toast('已解绑', 'ok')
+        } else toast(r?.message || '解绑失败', 'err')
+      }
+
+      const all = rows || []
+      const shown = onlyMulti ? all.filter((p) => p.accounts > 1) : all
+
+      return h(Card, {
+        title: '人员映射',
+        hint: '一个 id 一个记忆文件；同一个人在多个号上时，把它们绑成一个人，记忆就能通。绑之前先确认这两条 ID 真是同一个人 —— 绑错了等于把两个人的记忆并到一起。',
+      },
+        h('div', { className: 'wb-row', style: { marginBottom: 10 } },
+          h('input', {
+            className: 'wb-input wb-mono', style: { flex: 1, minWidth: 140 },
+            value: aId, placeholder: '要并掉的 userid',
+            onChange: (e) => setAId(e.target.value),
+          }),
+          h('span', { className: 'wb-dim', style: { alignSelf: 'center' } }, '→'),
+          h('input', {
+            className: 'wb-input wb-mono', style: { flex: 1, minWidth: 140 },
+            value: bId, placeholder: '并进这个 userid',
+            onChange: (e) => setBId(e.target.value),
+          }),
+          h(Btn, { kind: 'primary', disabled: busy, onClick: () => void bind() }, '绑成一个人')),
+
+        h('div', { className: 'wb-between', style: { marginBottom: 8 } },
+          h('div', { className: 'wb-dim wb-small' },
+            stat ? `认识 ${stat.people} 个人 · ${stat.accounts} 个账号 · ${stat.multi} 个有多个号` : '读取中…'),
+          h('div', { className: 'wb-row' },
+            h('label', { className: 'wb-row', style: { gap: 6, cursor: 'pointer' } },
+              h('input', { type: 'checkbox', checked: onlyMulti, onChange: (e) => setOnlyMulti(e.target.checked) }),
+              h('span', { className: 'wb-dim wb-small' }, '只看有多个号的')),
+            h(Btn, { sm: true, kind: 'ghost', onClick: () => void load() }, '刷新'))),
+
+        rows === null
+          ? h('div', { className: 'wb-dim wb-small' }, '读取中…')
+          : (shown.length
+            ? h('div', { className: 'wb-list' }, shown.map((p) => h('div', { key: p.id, className: 'wb-item' },
+              h('div', { className: 'main' },
+                h('div', { className: 't' }, p.name || '（没名字）'),
+                (p.list || []).map((acc) => h('div', { key: acc.channel + ':' + acc.userId, className: 'wb-between', style: { marginTop: 4 } },
+                  h('div', null,
+                    h('span', { className: 'wb-tag', style: { marginRight: 6 } }, acc.channel),
+                    h('span', { className: 'wb-mono wb-small' }, acc.userId),
+                    acc.name && acc.name !== p.name ? h('span', { className: 'wb-dim wb-small', style: { marginLeft: 6 } }, acc.name) : null),
+                  (p.list || []).length > 1
+                    ? h(Btn, { sm: true, kind: 'ghost', onClick: () => void unbind(acc) }, '解绑')
+                    : null))))))
+            : h(Empty, null, onlyMulti
+              ? '还没有谁有多个号。等接了第二个渠道，或者有人换了号，这里就会出现；也可以在上面直接填两个 ID 绑。'
+              : '还没记下任何人 —— 有人跟机器人说过话之后，这里就有了。'))
+      )
+    }
+
     function Access({ cfg, draft, setD, toast, reload }) {
       const [uid, setUid] = useState('')
       const [gid, setGid] = useState('')
@@ -974,9 +1226,6 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
       const observed = (cfg.observedBotName || '').trim()
       const typed = String(draft?.botName ?? cfg.botName ?? '').trim()
       return h('div', { className: 'wb-sect' },
-        h(Card, { title: '人格和名牌的关系', hint: '' },
-          h('div', { className: 'wb-note' },
-            '这里写它真正是谁 —— 想怎么写名字就怎么写。企微那边的名字只是名牌：别人用那个喊它，它答应；问它是谁，它还是答这里的自己。名牌和本人同时存在不矛盾，不用为了统一而删掉哪一边。')),
         h(Card, { title: '名牌', hint: '别人在企微里怎么称呼它。留空就只按群里学到的名字走；两边都填了，两个名字都会答应。' },
           h('div', { className: 'wb-grid' },
             h(Field, { label: '名牌' },
@@ -1043,6 +1292,10 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
       // 这里只留「确实需要选」的东西。看视频、收文件、MCP 写、真人身份发消息都不再是开关 ——
       // 它们的边界由「是不是管理员」「是私聊还是群」决定，不靠用户记得去打开。
       const browserMode = draft.features?.browser || 'admin'
+      const localMode = draft.features?.localFiles || 'roots'
+      // 加目录的输入框。放组件里而不是全局：这是「正在填、还没保存」的草稿，
+      // 跟着草稿走才不会被一次重新渲染清掉。
+      const [localNewDir, setLocalNewDir] = useState('')
       return h('div', { className: 'wb-page' },
         h(Card, {
           title: '浏览器操作',
@@ -1067,6 +1320,83 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
               : browserMode === 'off'
                 ? '谁都开不了。已经开着的浏览器不会自己关，去「连接」里点断开。'
                 : '只有管理员的私聊能用。默认就是这个。')),
+
+        h(Card, {
+          title: '本地文件',
+          hint: '让普通管理员也能读、看、发这台电脑上的文件。默认只能在下面列的目录里；主人的私聊不受这里限制。',
+        },
+          h('div', { className: 'wb-seg' },
+            h('button', {
+              type: 'button', className: cx(localMode === 'off' && 'on'),
+              onClick: () => setD('features.localFiles', 'off'),
+            }, '谁都不能用'),
+            h('button', {
+              type: 'button', className: cx(localMode === 'roots' && 'on'),
+              onClick: () => setD('features.localFiles', 'roots'),
+            }, '只能在指定目录'),
+            h('button', {
+              type: 'button', className: cx(localMode === 'all' && 'on'),
+              onClick: () => {
+                // 全盘 = 把整台电脑交给管理员。这一步不该点一下就生效。
+                if (localMode === 'all') return
+                if (!confirm('放开全盘之后，管理员可以让机器人读这台电脑上任意位置的文件（包括浏览器配置、其他程序的密钥）。确定要放开吗？')) return
+                setD('features.localFiles', 'all')
+              },
+            }, '全盘')),
+          h('div', { className: 'wb-dim wb-small', style: { marginTop: 8 } },
+            localMode === 'all'
+              ? '已放开全盘：管理员能读这台电脑上任意文件。要收回来就切回「只能在指定目录」。'
+              : localMode === 'off'
+                ? '管理员一个文件都碰不到。主人自己的私聊不受影响。'
+                : '管理员只能读下面这些目录里的文件。目录表空着 = 一个都读不了。'),
+
+          // 目录表只在「指定目录」这一档才有意义，别的档位下藏起来，
+          // 免得用户以为「我列了目录却没生效」。
+          localMode === 'roots' ? h('div', { style: { marginTop: 12 } },
+            (Array.isArray(draft.localFileRoots) ? draft.localFileRoots : []).map((root, i) => {
+              // 目录存不存在要能一眼看出来：盘没挂上、路径打错一个字母，
+              // 面板上看着有这一行，实际一个文件都读不了 —— 那种「配了却不生效」
+              // 是最难自己查出来的。
+              const info = (st?.localRoots || []).find((r) => r.path === root)
+              const bad = info && !info.exists
+              return h('div', { className: 'wb-between', style: { marginBottom: 6 } }, 
+                h('div', { style: { minWidth: 0 } },
+                  h('div', { style: { fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all' } }, root),
+                  bad ? h('div', { className: 'wb-small', style: { color: '#dc2626' } }, '这个目录现在不在了（盘没挂上，或者路径打错了）') : null),
+                h('button', {
+                  type: 'button', className: 'wb-btn-sm',
+                  onClick: () => setD('localFileRoots', (draft.localFileRoots || []).filter((_, j) => j !== i)),
+                }, '删掉'))
+            }),
+            (draft.localFileRoots || []).length === 0
+              ? h('div', { className: 'wb-dim wb-small' }, '还没加目录 —— 现在管理员一个文件都读不了。')
+              : null,
+            h('div', { className: 'wb-row', style: { marginTop: 8 } },
+              h('input', {
+                className: 'wb-input', value: localNewDir,
+                placeholder: '粘贴一个目录，比如 D:\\资料',
+                onChange: (e) => setLocalNewDir(e.target.value),
+              }),
+              h('button', {
+                type: 'button', className: 'wb-btn-sm',
+                onClick: () => {
+                  const v = String(localNewDir || '').trim().replace(/^["']|["']$/g, '')
+                  if (!v) return
+                  // 绝对路径校验：相对路径会被服务端按进程 cwd 解析，
+                  // 用户看到的是「我填了 D:\x，它却在别的地方找」。
+                  if (!/^([A-Za-z]:[\\/]|\\\\)/.test(v) && !v.startsWith('/')) {
+                    toast('要填绝对路径，比如 D:\\资料', 'err')
+                    return
+                  }
+                  const list = Array.isArray(draft.localFileRoots) ? draft.localFileRoots : []
+                  if (list.some((r) => r.toLowerCase() === v.toLowerCase())) {
+                    toast('这个目录已经加过了', 'err')
+                    return
+                  }
+                  setD('localFileRoots', [...list, v])
+                  setLocalNewDir('')
+                },
+              }, '加上'))) : null),
 
         h(Card, { title: '谁能让机器人发文件', hint: '默认只给管理员。开放模式下建议保持默认，不然谁都能让它往群里甩文件。' },
           h('div', { className: 'wb-seg' },
@@ -1178,7 +1508,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
         if (!kind) return ''
         if (kind === 'image') return '去上面换一张（太大的先缩小）'
         if (kind === 'auth') return '点上面的「去企微授权」'
-        if (kind === 'config') return '去「用户 → 配置 MCP」把 disk / mail / doc 填一个'
+        if (kind === 'config') return '去「用户 → 个人配置」把 disk / mail / doc 填一个'
         if (kind === 'chat') return '检查这个会话还在不在（群解散 / 人被移出）'
         if (kind === 'remote') return '等一会儿，它会自己重试'
         return '照原文报错查一下'
@@ -1812,7 +2142,20 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
       const [models, setModels] = useState(null)
       const [sk, setSk] = useState([])
       const [skQ, setSkQ] = useState('')
+      const [scanned, setScanned] = useState(null)
+      const [arStats, setArStats] = useState(null)
+      const [arQ, setArQ] = useState('')
+      const [arTags, setArTags] = useState('')
+      const [arRows, setArRows] = useState(null)
+      const [arOne, setArOne] = useState(null)
       const [busy, setBusy] = useState('')
+      // 「几点整理」的输入草稿。null = 没在写，显示配置里的值；
+      // 一旦用户开始敲，就先只改这里，写成一个真时间点才同步进 draft。
+      const [timesText, setTimesText] = useState(null)
+      // 灵活模式那两个秒数框同理：数字框里的空串也是「正在写」，
+      // 不能一边清空一边被填回默认值 —— 那样根本删不掉原来的数字。
+      const [flexIdleText, setFlexIdleText] = useState(null)
+      const [flexGapText, setFlexGapText] = useState(null)
       const load = useCallback(async (query) => {
         const r = await get('/memory' + (query ? '?q=' + encodeURIComponent(query) : ''))
         if (r?.ok) { setRows(r.rows || []); setStats(r.stats || null) }
@@ -1825,7 +2168,11 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
         const r = await get('/memory/status')
         if (r?.ok) setSt(r)
       }, [])
-      useEffect(() => { void load(''); void loadSkills(''); void loadState() }, [load, loadSkills, loadState])
+      const loadArchive = useCallback(async () => {
+        const r = await get('/archive')
+        if (r?.ok) setArStats(r.stats || null)
+      }, [])
+      useEffect(() => { void load(''); void loadSkills(''); void loadState(); void loadArchive() }, [load, loadSkills, loadState, loadArchive])
       useEffect(() => { if (!models) void get('/memory/models').then((r) => r?.ok && setModels(r)) }, [models])
 
       const del = async (id) => { const r = await post('/memory/delete', { id }); if (r?.ok) { toast('删了', 'ok'); void load(q) } }
@@ -1842,6 +2189,34 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
         setBusy('')
         toast(r?.message || '跑完了', r?.ok ? 'ok' : 'err')
         void loadSkills(skQ); void loadState()
+      }
+      // 扫磁盘上的 SKILL.md。只扫不导：扫出来的先列着，用户点了才进库
+      // —— 工作区里别人的技能跟这台机器人无关，不能自动塞进共享库。
+      const scanDisk = async () => {
+        setBusy('scan')
+        const r = await get('/skills/scan')
+        setBusy('')
+        if (r?.ok) {
+          setScanned(r.rows || [])
+          if (!(r.rows || []).length) toast('没找到 SKILL.md', 'err')
+        } else toast(r?.message || '扫描失败', 'err')
+      }
+
+      // 问答档案：搜 → 列表 → 点开某一轮才拉全文（正文可能几千字）
+      const searchArchive = async () => {
+        setBusy('ar-search')
+        const qs = []
+        if (arQ.trim()) qs.push('q=' + encodeURIComponent(arQ.trim()))
+        if (arTags.trim()) qs.push('tags=' + encodeURIComponent(arTags.trim()))
+        const r = await get('/archive/search' + (qs.length ? '?' + qs.join('&') : ''))
+        setBusy('')
+        if (r?.ok) setArRows(r.rows || [])
+        else toast(r?.message || '搜失败', 'err')
+      }
+      const openRound = async (id) => {
+        const r = await get('/archive/round?id=' + encodeURIComponent(id))
+        if (r?.ok) setArOne(r.round)
+        else toast(r?.message || '没找到', 'err')
       }
       const curModel = draft.model?.provider && draft.model?.model
         ? draft.model.provider + '|' + draft.model.model
@@ -1863,7 +2238,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
               h('div', null, '自动整理'),
               h('div', { className: 'wb-dim wb-small' }, draft.memory?.autoDistill === false
                 ? '关着，只能手动点'
-                : draft.memory?.mode === 'flexible' ? '灵活：聊完静默一会儿就整理' : `定时：${(draft.memory?.distillTimes || st?.times || ['17:00']).join(' / ')}`)),
+                : draft.memory?.mode === 'flexible' ? '灵活：聊完静默一会儿就整理' : `定时：${(draft.memory?.distillTimes || st?.times || [DEFAULT_DISTILL_TIME]).join(' / ')}`)),
             h(Switch, { on: draft.memory?.autoDistill !== false, onChange: (v) => setD('memory.autoDistill', v) })),
           h('div', { className: 'wb-row', style: { marginBottom: 10 } },
             h('span', { className: 'wb-small wb-dim', style: { alignSelf: 'center' } }, '整理节奏'),
@@ -1881,28 +2256,75 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
             h('div', { className: 'wb-row', style: { marginBottom: 10 } },
               h('span', { className: 'wb-small wb-dim', style: { alignSelf: 'center', width: 90 } }, '聊完多久后整理'),
               h('input', {
-                className: 'wb-input', style: { width: 90 }, type: 'number', min: 0.5, max: 360, step: 'any',
-                value: (draft.memory?.flexIdleSec ?? 180) / 60,
-                onChange: (e) => setD('memory.flexIdleSec', Math.max(30, Math.round((Number(e.target.value) || 3) * 60))),
+                className: 'wb-input', style: { width: 90 }, type: 'text', inputMode: 'numeric',
+                value: flexIdleText === null ? String(draft.memory?.flexIdleSec ?? 60) : flexIdleText,
+                onChange: (e) => {
+                  const v = e.target.value
+                  setFlexIdleText(v)
+                  // 只认纯数字：写成 300 就立刻生效，写到一半（空串、'3'）先留着，
+                  // 不清空不填回，否则退格键等于没用。
+                  if (secOk(v)) setD('memory.flexIdleSec', clampSec(v, 30, 21600, 60))
+                },
+                onBlur: () => {
+                  const raw = flexIdleText
+                  if (raw === null) return
+                  if (secOk(raw)) setD('memory.flexIdleSec', clampSec(raw, 30, 21600, 60))
+                  else if (raw.trim()) toast('这个不是秒数，还是按原来的 ' + (draft.memory?.flexIdleSec ?? 60) + ' 秒', 'err')
+                  setFlexIdleText(null)
+                },
               }),
-              h('span', { className: 'wb-small wb-dim' }, '分钟（最后一条消息后的静默时间，默认3分钟）')),
+              h('span', { className: 'wb-small wb-dim' }, '秒（最后一条消息后的静默时间，默认60秒，最短30秒）')),
             h('div', { className: 'wb-row', style: { marginBottom: 10 } },
               h('span', { className: 'wb-small wb-dim', style: { alignSelf: 'center', width: 90 } }, '两次整理间隔'),
               h('input', {
-                className: 'wb-input', style: { width: 90 }, type: 'number', min: 0.5, max: 1440, step: 'any',
-                value: (draft.memory?.flexMinGapSec ?? 900) / 60,
-                onChange: (e) => setD('memory.flexMinGapSec', Math.max(30, Math.round((Number(e.target.value) || 15) * 60))),
+                className: 'wb-input', style: { width: 90 }, type: 'text', inputMode: 'numeric',
+                value: flexGapText === null ? String(draft.memory?.flexMinGapSec ?? 300) : flexGapText,
+                onChange: (e) => {
+                  const v = e.target.value
+                  setFlexGapText(v)
+                  if (secOk(v)) setD('memory.flexMinGapSec', clampSec(v, 30, 86400, 300))
+                },
+                onBlur: () => {
+                  const raw = flexGapText
+                  if (raw === null) return
+                  if (secOk(raw)) setD('memory.flexMinGapSec', clampSec(raw, 30, 86400, 300))
+                  else if (raw.trim()) toast('这个不是秒数，还是按原来的 ' + (draft.memory?.flexMinGapSec ?? 300) + ' 秒', 'err')
+                  setFlexGapText(null)
+                },
               }),
-              h('span', { className: 'wb-small wb-dim' }, '分钟（防接连反复整理，默认15分钟）'))
-          ) : h('div', { className: 'wb-row', style: { marginBottom: 10 } },
-            h('span', { className: 'wb-small wb-dim', style: { alignSelf: 'center' } }, '几点整理'),
-            h('input', {
-              className: 'wb-input', style: { width: 90 },
-              value: (draft.memory?.distillTimes || ['17:00']).join(','),
-              placeholder: '17:00',
-              onChange: (e) => setD('memory.distillTimes', e.target.value.split(/[,，\s]+/).filter(Boolean)),
-            }),
-            h('span', { className: 'wb-small wb-dim' }, '本地时间，可写多个用逗号隔开')),
+              h('span', { className: 'wb-small wb-dim' }, '秒（防接连反复整理，默认300秒，最短30秒）'))
+          ) : h('div', null,
+            h('div', { className: 'wb-row', style: { marginBottom: 4 } },
+              h('span', { className: 'wb-small wb-dim', style: { alignSelf: 'center' } }, '几点整理'),
+              h('input', {
+                className: 'wb-input', style: { width: 90 },
+                value: timesText === null ? timeListText(draft.memory?.distillTimes) : timesText,
+                placeholder: DEFAULT_DISTILL_TIME,
+                onChange: (e) => {
+                  const v = e.target.value
+                  setTimesText(v)
+                  // 写成一个真时间点才落库：这样敲到一半不会被配置清洗打回原形，
+                  // 但已经合法的部分立刻生效，不用非得等离开焦点。
+                  if (timeListOk(v)) setD('memory.distillTimes', parseTimeList(v))
+                },
+                onBlur: () => {
+                  // 离开焦点时收口：写成什么就是什么；一个有效时间点都没有
+                  // （或者压根没写成）就当没改过，但要明说一句 ——
+                  // 悄悄弹回原样，用户会以为自己改成功了。
+                  const list = parseTimeList(timesText === null ? timeListText(draft.memory?.distillTimes) : timesText)
+                  if (list.length) setD('memory.distillTimes', list)
+                  else if (timesText !== null && timesText.trim()) {
+                    toast('没写成时间点，还是按原来的 ' + timeListText(draft.memory?.distillTimes) + ' 整理', 'err')
+                  }
+                  setTimesText(null)
+                },
+              }),
+              h('span', { className: 'wb-small wb-dim' }, '本地时间，可写多个用逗号隔开')),
+            // 敲到一半的不合法内容也要说话：不然用户以为存上了，其实一直被丢掉。
+            timesText !== null && !timeListPending(timesText) && !timeListOk(timesText)
+              ? h('div', { className: 'wb-small', style: { color: 'var(--wb-danger)', marginLeft: 90 } },
+                '这串里没有能认的时间点，写完才算数。写成 9 或 09:00 都行。')
+              : null),
           h('div', { className: 'wb-row', style: { marginBottom: 10 } },
             h('span', { className: 'wb-small wb-dim', style: { alignSelf: 'center' } }, '整理用哪个模型'),
             h('select', {
@@ -1944,6 +2366,46 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
               h(Btn, { sm: true, kind: 'ghost', onClick: () => void del(m.id) }, '删'))))
             : h(Empty, null, '还没有记忆。聊几句，或者点上面的「现在整理一次」。')),
 
+        // 问答档案：和记忆分开。记忆是提炼过的结论，档案是每轮原始过程
+        // （问了什么、答了什么、当时怎么想的）—— 给「翻旧账」用。
+        h(Card, {
+          title: '问答档案',
+          hint: '每一轮问答的原文，加上它当时的思路节点。按月分文件、按日期和标签建索引，翻起来不用扫全库。档案只增不删，换机器人时才清。',
+          right: arStats ? h('div', { className: 'wb-dim wb-small' }, `${arStats.rounds} 轮 · ${arStats.size} · ${arStats.tags} 个标签`) : null,
+        },
+          h('div', { className: 'wb-row', style: { marginBottom: 12 } },
+            h('input', { className: 'wb-input', style: { flex: 1, minWidth: 200 }, value: arQ, placeholder: '按内容搜（留空则按标签/人/日期筛）', onChange: (e) => setArQ(e.target.value), onKeyDown: (e) => e.key === 'Enter' && void searchArchive() }),
+            h('input', { className: 'wb-input', style: { width: 160 }, value: arTags, placeholder: '标签（逗号隔开）', onChange: (e) => setArTags(e.target.value) }),
+            h(Btn, { onClick: () => void searchArchive(), disabled: busy === 'ar-search' }, busy === 'ar-search' ? '搜…' : '搜')),
+          arRows
+            ? (arRows.length
+              ? h('div', { className: 'wb-list' }, arRows.slice(0, 50).map((r) => h('div', { key: r.id, className: 'wb-item' },
+                h('span', { className: 'wb-tag brand' }, (r.tags || [])[0] || '问答'),
+                h('div', { className: 'main' },
+                  h('div', { className: 't', style: { fontWeight: 500 } }, String(r.question || '').slice(0, 80) || '（没问）'),
+                  h('div', { className: 'd' }, [
+                    r.userName || r.userId,
+                    r.chatName,
+                    (r.nodes || []).length ? `思路 ${r.nodes.length} 个节点` : '',
+                    (r.tags || []).slice(0, 3).map((t) => '#' + t).join(' '),
+                    timeAgo(r.at),
+                  ].filter(Boolean).join(' · '))),
+                h(Btn, { sm: true, kind: 'ghost', onClick: () => void openRound(r.id) }, '看全文'))))
+              : h(Empty, null, '没搜到。留空搜一次能看到全部月份。'))
+            : null,
+          // 全文弹窗：正文可能很长，所以只在点了之后才拉
+          arOne ? h('div', { style: { marginTop: 12, padding: '10px 12px', border: '1px solid var(--wb-line)', borderRadius: 8, maxHeight: 420, overflow: 'auto' } },
+            h('div', { className: 'wb-between', style: { marginBottom: 8 } },
+              h('div', { className: 'wb-small' }, `${arOne.userName || arOne.userId} · ${arOne.chatName} · ${new Date(arOne.at).toLocaleString()}`),
+              h(Btn, { sm: true, kind: 'ghost', onClick: () => setArOne(null) }, '收起')),
+            h('div', { style: { marginBottom: 8 } }, h('b', null, '问：'), arOne.question || '（没问）'),
+            h('div', { style: { marginBottom: 8, whiteSpace: 'pre-wrap' } }, h('b', null, '答：'), arOne.answer || '（没答）'),
+            (arOne.nodes || []).length
+              ? h('div', null,
+                h('b', null, '当时怎么想的：'),
+                h('ol', { style: { margin: '6px 0 0 18px', padding: 0 } }, arOne.nodes.map((n, i) => h('li', { key: i, style: { marginBottom: 4 } }, n))))
+              : h('div', { className: 'wb-dim wb-small' }, '这一轮没有留下思路节点。')) : null),
+
         // 所学技能：跨会话共享，跟记忆分开管 —— 记忆是「关于谁」，技能是「怎么做」
         h(Card, {
           title: '所学技能',
@@ -1959,7 +2421,33 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
               const name = window.prompt('给这条做法起个名字（4~8 个字）') || '做法'
               const r = await post('/skills/save', { name, text })
               if (r?.ok) { toast('加了', 'ok'); void loadSkills(skQ) } else toast(r?.message || '没加上', 'err')
-            } }, '手动加一条')),
+            } }, '手动加一条'),
+            h(Btn, { kind: 'ghost', onClick: scanDisk, disabled: busy === 'scan' }, busy === 'scan' ? '扫描中…' : '从磁盘导入')),
+          // 扫出来的东西先列在这儿让用户挑，点「全部导入」才真写进库。
+          // 直接扫完就导会把工作区里别人写的、跟这台机器人无关的 SKILL.md
+          // 一并塞进共享技能库，然后它们会出现在每一轮对话的提示里。
+          scanned
+            ? h('div', { style: { marginBottom: 12, padding: '10px 12px', border: '1px solid var(--wb-line)', borderRadius: 8 } },
+              h('div', { className: 'wb-between', style: { marginBottom: 8 } },
+                h('div', { className: 'wb-small' }, `磁盘上找到 ${scanned.length} 个技能（${scanned.filter((x) => x.imported).length} 个已在库里）`),
+                h('div', { className: 'wb-row' },
+                  h(Btn, { sm: true, onClick: async () => {
+                    const fresh = scanned.filter((x) => !x.imported)
+                    if (!fresh.length) { toast('都在库里了', 'ok'); return }
+                    const r = await post('/skills/import', { items: fresh.map((x) => ({ name: x.name, text: x.text })) })
+                    if (r?.ok) { toast(`导入了 ${r.imported} 个${r.skipped?.length ? `，跳过 ${r.skipped.length} 个` : ''}`, 'ok'); void loadSkills(skQ); void scanDisk() } else toast(r?.message || '导入失败', 'err')
+                  } }, `全部导入（${scanned.filter((x) => !x.imported).length}）`),
+                  h(Btn, { sm: true, kind: 'ghost', onClick: () => setScanned(null) }, '收起'))),
+              h('div', { className: 'wb-list' }, scanned.slice(0, 100).map((x) => h('div', { key: x.file, className: 'wb-item' },
+                h('span', { className: 'wb-tag' + (x.imported ? '' : ' brand') }, x.imported ? '已在库' : '新'),
+                h('div', { className: 'main' },
+                  h('div', { className: 't', style: { fontWeight: 500 } }, x.name),
+                  h('div', { className: 'd' }, [x.description || x.text.slice(0, 60), x.source].filter(Boolean).join(' · '))),
+                x.imported ? null : h(Btn, { sm: true, kind: 'ghost', onClick: async () => {
+                  const r = await post('/skills/import', { items: [{ name: x.name, text: x.text }] })
+                  if (r?.ok) { toast('导入了', 'ok'); void loadSkills(skQ); void scanDisk() } else toast('导入失败', 'err')
+                } }, '导入')))))
+            : null,
           sk.length
             ? h('div', { className: 'wb-list' }, sk.slice(0, 200).map((s) => h('div', { key: s.id, className: 'wb-item' },
               h('span', { className: 'wb-tag brand' }, s.name),
@@ -2146,7 +2634,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
               h(Btn, { kind: 'ghost', onClick: () => setStep(4) }, '先跳过，以后再说'))) : null,
           step === 4 ? h('div', null,
             h('p', { className: 'wb-hint' }, 'MCP 是可选增强，共 8 个服务：消息、邮件、文档、待办、日程、会议、微盘、通讯录。配了「消息」能读群历史、发文件；想让机器人「先回一张图」，需要有「邮件」「文档」「微盘」里任意一个（图片得先传上去换成 media_id）。'),
-            h('p', { className: 'wb-hint', style: { marginTop: 8 } }, '去哪配：面板「用户」页 → 管理员列表 → 找到主人 → 点「配置 MCP」→ 选服务标签 → 贴对应的 https://qyapi.weixin.qq.com/mcp/v2/bot/<服务>?apikey=<KEY> → 点「存」，再点「测一下」。只有主人配的才生效。'),
+            h('p', { className: 'wb-hint', style: { marginTop: 8 } }, '去哪配：面板「用户」页 → 管理员列表 → 找到主人 → 点「个人配置」→ 选服务标签 → 贴对应的 https://qyapi.weixin.qq.com/mcp/v2/bot/<服务>?apikey=<KEY> → 点「存」，再点「测一下」。只有主人配的才生效。'),
             h('div', { className: 'wb-row', style: { marginTop: 16 } },
               h(Btn, { kind: 'primary', onClick: () => void finish() }, '知道了，完成'),
               h(Btn, { kind: 'ghost', onClick: () => void finish() }, '先不配，直接完成'))) : null,

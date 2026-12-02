@@ -57,9 +57,6 @@ const DROP_ON_SWITCH = [
   'accessMode',
 ]
 
-/** 上一次清理留下的说明，面板要显示给用户看 */
-export const LAST_SWITCH_KEY = 'lastIdentitySwitch'
-
 /**
  * 判断这份配置是否属于当前 botId。
  * @returns {{ stale: boolean, from: string, to: string }}
@@ -76,9 +73,8 @@ export function identityCheck(cfg) {
  * 把配置里跟身份有关的部分清干净，其余原样保留。
  * 纯函数：不改入参，返回新对象。
  */
-export function clearIdentity(cfg, { reason = '' } = {}) {
+export function clearIdentity(cfg) {
   const out = clone(cfg || {})
-  const from = String(out?.[IDENTITY_KEY] || '')
   const to = String(out?.botId || '')
   for (const k of DROP_ON_SWITCH) delete out[k]
   // 只保留白名单里的偏好项，其余未知键一律不搬 —— 将来新增的身份相关字段
@@ -88,12 +84,6 @@ export function clearIdentity(cfg, { reason = '' } = {}) {
   const next = { ...kept }
   next.botId = to
   next[IDENTITY_KEY] = to
-  next[LAST_SWITCH_KEY] = {
-    at: Date.now(),
-    from,
-    to,
-    reason: String(reason || '换了机器人，旧配置已清空'),
-  }
   return next
 }
 
@@ -112,17 +102,7 @@ export function settleIdentity(cfg) {
   }
   return {
     changed: true,
-    cfg: clearIdentity(cfg, { reason: `机器人从 ${check.from || '（未记录）'} 换成 ${check.to}` }),
+    cfg: clearIdentity(cfg),
     check,
-  }
-}
-
-/** 面板上那句提示 */
-export function switchNotice(cfg) {
-  const s = cfg?.[LAST_SWITCH_KEY]
-  if (!s || !s.at) return null
-  return {
-    at: s.at,
-    text: `换了机器人之后，原来的管理员、白名单、会话记录都已清空（上一台 ${s.from || '未记录'} → 这一台 ${s.to || '未记录'}）。需要重新把自己加成主人。`,
   }
 }

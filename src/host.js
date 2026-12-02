@@ -14,8 +14,8 @@ import { join, dirname, basename, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash, randomUUID } from 'node:crypto'
 
-import { loadConfig, saveConfig, publicConfig, merge, DATA_DIR, HOME } from './core/config.js'
-import { settleIdentity, clearIdentity, switchNotice, IDENTITY_KEY } from './core/identity.js'
+import { loadConfig, saveConfig, publicConfig, merge, DATA_DIR, HOME, DEFAULTS } from './core/config.js'
+import { settleIdentity, clearIdentity, identityCheck, IDENTITY_KEY } from './core/identity.js'
 import { createLogger, recentLogs, redact, debugEnabled, setDebugEnabled } from './core/logger.js'
 import { fireAndForget } from './core/safe.js'
 import { record as recordActivity, recentEntries, chatStats, flushLog, clearActivity } from './core/activity.js'
@@ -23,24 +23,29 @@ import * as chatlog from './core/chatlog.js'
 import { resolveModel, listModels, ask as askModel } from './core/model.js'
 import { createConsolidator } from './memory/consolidate.js'
 import * as skills from './memory/skills.js'
+import { scanSkills, markExisting } from './memory/skill-scan.js'
 import { createVault, mcpRef, REF } from './core/vault.js'
 import { checkQuota, addUsage, tickMinute, usageSnapshot, resetUsage, estimateTokens } from './core/quota.js'
 import { createWecomClient, WecomApiError, WecomUncertainError } from './wecom/client.js'
 import { createMcpClient, MCP_SERVICES, validateMcpUrl, probeService } from './wecom/mcp.js'
 import { diagnoseChatId } from './wecom/diagnose.js'
-import { noteInbound, hydrateChatIds } from './wecom/chatid.js'
-import { createHub, WORKSPACE_TITLE } from './chat/hub.js'
+import { noteInbound, hydrateChatIds, resetChatIdCache } from './wecom/chatid.js'
+import { createHub, WORKSPACE_TITLE, workspaceDirOf } from './chat/hub.js'
 import { checkAccess, autoRegister, deniedReply, userInAllow, groupInAllow } from './chat/access.js'
 import * as pending from './chat/pending.js'
+import * as people from './core/people.js'
 import { createMerger } from './chat/merge.js'
 import { createPlaceholder } from './chat/placeholder.js'
 import { createBackfill } from './chat/backfill.js'
 import { normalizeInbound, attachInboundImage, attachInboundFile } from './chat/inbound.js'
 import { KERNEL_IMAGE_MIMES } from './wecom/media.js'
-import { listPersonas, readPersona, savePersona, deletePersona, createPersona, personaText, rulesText } from './persona/personas.js'
+import { listPersonas, readPersona, savePersona, deletePersona, createPersona, personaText, rulesText, clearUserPersonas } from './persona/personas.js'
 import * as memory from './memory/store.js'
+import * as archive from './memory/archive.js'
 import { buildTools } from './tools/wecom.js'
 import { buildBrowserTools } from './tools/browser.js'
+import { buildLocalTools } from './tools/local.js'
+import { localFsState, rootsOf, describeRoot } from './fs/local.js'
 import { buildVideoTools } from './tools/video.js'
 import { createBrowserManager } from './browser/manager.js'
 import { createVideoLogin } from './video/login.js'
@@ -51,6 +56,7 @@ import { createDouyinResolver } from './video/douyin.js'
 import { createDouyinWatch } from './video/douyin-watch.js'
 import { buildDouyinTools } from './tools/douyin.js'
 import { createAsr } from './video/asr.js'
+import { planReset, runReset, sizeOfDir, TIERS } from './core/reset.js'
 
 export const name = 'wecom-bot'
 export const inject = ['agents', 'sessions', 'webServer', 'timer', 'workspaceRegistry', 'attachments', 'systemPrompt', 'llm']
@@ -94,6 +100,7 @@ export function apply(ctx) {
   const variable = (n, fn) => ctx.effect(() => ctx.systemPrompt.variable(n, fn), `wecom-bot: 变量 ${n}`)
   variable('wecom_persona', () => personaText(cfg))
   variable('wecom_rules_owner', () => rulesText('owner', cfg))
+  variable('wecom_rules_admin', () => rulesText('admin', cfg))
   variable('wecom_rules_social', () => rulesText('social', cfg))
   // 记忆与场景提示：每轮都拼，但内容短（只放高相关的几条）
   variable('wecom_context', () => contextLineOf())
@@ -314,6 +321,21 @@ export function apply(ctx) {
     return message.content.filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n').trim()
   }
 
+  /**
+   * 取这一轮模型的思考过程（reasoning 块）。
+   *
+   * DSH 把 reasoning 单独存成 {type:'reasoning', text} 块，和正文并列。
+   * 一份都没有就返回空串 —— 不是所有模型都会输出思考过程。
+   */
+  function reasoningOf(message) {
+    if (!message || !Array.isArray(message.content)) return ''
+    return message.content
+      .filter((b) => b && b.type === 'reasoning' && typeof b.text === 'string')
+      .map((b) => b.text)
+      .join('\n')
+      .trim()
+  }
+
   function isSilence(text) {
     const t = String(text || '').trim()
     return t === '' || t === SILENCE || t === '［沉默］' || t === '(沉默)' || t === '（沉默）'
@@ -343,6 +365,15 @@ export function apply(ctx) {
       if (d.interrupted) return
       const t = textOf(d.message)
       if (t) { st.lastTurn = d.turn; st.text = t }
+      // 思考过程也留着：archive 要把它蒸馏成「思路节点」存下来。
+      // 同一个 turn 可能有多条 assistant/message（工具调用会切段），
+      // 所以是追加而不是覆盖 —— 只留最后一段会把中间的决策过程丢掉。
+      const r = reasoningOf(d.message)
+      if (r) {
+        st.lastTurn = d.turn
+        st.reasoning = st.reasoning ? `${st.reasoning}\n${r}` : r
+        if (st.reasoning.length > 60000) st.reasoning = st.reasoning.slice(-60000)
+      }
       return
     }
 
@@ -358,15 +389,46 @@ export function apply(ctx) {
       if (!completed) {
         const detail = String(d.reason?.error?.message || d.reason?.failure?.message || '').replace(/\s+/g, ' ').slice(0, 180)
         log.warn(`${st.chat.chatId} 这一轮没正常结束（${d.reason?.kind || '?'}${detail ? '：' + redact(detail) : ''}）`)
+        // 失败的一轮也进档案：以后排查「它当时到底怎么想的」就靠这个。
+        recordRound(st, '', `这一轮没跑完：${detail || d.reason?.kind || '未知'}`)
         fireAndForget(replyTo(frame, '这次没跑完，出错了。再试一次？').finally(done), '回复出错提示', log)
         return
       }
       if (isSilence(text)) {
         log.info(`${st.chat.chatId} 这一轮不说话`)
+        recordRound(st, '', '')
         fireAndForget(replyTo(frame, '', true).finally(done), '回复静默', log)
         return
       }
+      recordRound(st, text, '')
       fireAndForget(replyTo(frame, clip(text)).finally(done), '回复消息', log)
+    }
+  }
+
+  /**
+   * 把这一轮「问了什么 / 答了什么 / 当时怎么想的」存进问答档案。
+   *
+   * 为什么不放在 replyTo 里：replyTo 只管「发出去」，而档案要的是「这一轮」——
+   * 包括没发出去的情况（模型回了但发送失败、或者它选择沉默）。
+   * 档案是给以后翻的，不是给这次对话用的，所以不能只在成功发送时才记。
+   *
+   * 失败只 warn：记档案失败绝不能影响回消息。
+   */
+  function recordRound(st, answer, note) {
+    try {
+      if (!cfg.features.memory) return
+      archive.recordRound({
+        question: st.said || '',
+        answer: String(answer || '') + (note ? `\n\n（${note}）` : ''),
+        reasoning: st.reasoning || '',
+        chatId: st.chat.chatId,
+        kind: st.chat.kind,
+        chatName: st.chat.name || st.chat.displayName || st.chat.groupName || '',
+        userId: st.chat.userId || '',
+        userName: st.chat.displayName || st.chat.name || '',
+      })
+    } catch (error) {
+      log.warn(`记问答档案失败：${error.message}`)
     }
   }
 
@@ -454,24 +516,44 @@ export function apply(ctx) {
     const head = `【现在跟你说话的人】${name || '（没名字）'}${chat.userId ? `（ID ${chat.userId}）` : ''}，在${where}。`
     let mine = []
     try {
+      // 多渠道同一个人：把他名下所有渠道的 id 一起拿去查。
+      // 单渠道时 aboutList 就是 [他这一个 id]，和以前完全等价；
+      // 接上第二个渠道之后，企微里记的事在那边也召得回来（见 core/people.js）。
+      const pid = people.personOf('wecom', chat.userId || '', name)
+      const ids = pid ? people.userIdsOf(pid) : []
       mine = memory.recall('', {
         about: chat.userId || '',
+        aboutList: ids.length > 1 ? ids : [],
         chatId: chat.chatId || '',
-        limit: 6,
+        // 跨会话回收：私聊时把「这个人也待过的群」里的场景记忆带回来。
+        // 只带他本人在场的（participants 里有他）—— 群里说过的话他本来就听见了，
+        // 这不是泄露；他不在场的、别人私聊说的，一律不带。
+        dmWith: chat.kind === 'dm' ? chat.userId : '',
+        limit: 8,
         // 不写召回日志、不落盘：这条是每轮自动塞的，不是模型主动回忆。
         // 每条消息都改一次 memory.json，群消息一多就把磁盘打满。
         silent: true,
       })
     } catch {}
     if (!mine.length) return `${head}你目前对他没有印象（记忆库里没有关于他的事）。`
-    // 只要「关于这个人」的：public/skill 是所有会话共享的，混进这段会挤掉
-    // 真正属于他的那几条，而它们本来就在系统提示的「学会的做法」里。
-    const only = mine.filter((h) => h.it.about && String(h.it.about) === String(chat.userId))
+    // 只要「关于这个人」的 + 「他在别处说过/发生过」的：
+    // public/skill 是所有会话共享的，混进这段会挤掉真正属于他的那几条，
+    // 而它们本来就在系统提示的「学会的做法」里。
+    const only = mine.filter((h) => {
+      // 他自己名下任何一个渠道 id 记的都算（多渠道同一个人）
+      if (h.it.about && (String(h.it.about) === String(chat.userId) || ids.includes(String(h.it.about)))) return true
+      // 跨场景带回来的（私聊里想起群里的上下文）
+      if (h.it.scope === 'scene' && h.it.chatId && String(h.it.chatId) !== String(chat.chatId)) {
+        return Array.isArray(h.it.participants) && h.it.participants.includes(String(chat.userId))
+      }
+      return false
+    })
     if (!only.length) return `${head}你目前对他没有印象（记忆库里没有关于他的事）。`
-    const lines = only.map((h) => `· ${h.it.text}`)
+    const lines = only.map((h) => `· ${memory.renderLine(h.it, chat.chatId)}`)
     return [
       head,
-      '你记得关于他的事（从以前的对话里记下来的，直接当自己知道就行，别问「你怎么知道」）：',
+      '你记得关于他的事（从以前的对话里记下来的，直接当自己知道就行，别问「你怎么知道」）。'
+        + '标了「在群里说的」是从别的会话带回来的上下文，可以自然地接上，但别说成「你刚才说的」：',
       ...lines,
     ].join('\n')
   }
@@ -578,7 +660,7 @@ export function apply(ctx) {
       const turnDone = new Promise((resolve) => { resolveTurn = resolve })
       let settled = false
       const finishTurn = () => { if (!settled) { settled = true; resolveTurn() } }
-      turnState.set(sid, { chat, frame, text: '', lastTurn: -1, startedAt: Date.now(), said: merged, finishTurn })
+      turnState.set(sid, { chat, frame, text: '', reasoning: '', lastTurn: -1, startedAt: Date.now(), said: merged, finishTurn })
 
       // 附件
       const attachments = []
@@ -988,6 +1070,16 @@ export function apply(ctx) {
   // 这条不是配置项，是写死的边界 —— 一个群成员不该能操纵主人电脑上的浏览器。
   const browserTools = buildBrowserTools({ getBrowser: () => browser, getConfig, log })
 
+  // 本机文件（读 / 列 / 发）：普通管理员私聊档位给，路径由 src/fs/local.js 的
+  // 目录护栏把关（默认只在主人列的目录里，可在面板切全盘）。
+  // 主人私聊不走这一套 —— 那边有完整的 tool-fs，不需要再包一层。
+  const localTools = buildLocalTools({
+    getConfig,
+    mcpFor,
+    chatOfSession,
+    log: logger.child('local'),
+  })
+
   // 看视频：所有档位都能看（只是读文件/抽帧，不碰本机别的东西）。
   //
   // 存的是 **Promise 不是数组** —— 原来是 `let videoTools = []` + then 里赋值，
@@ -1064,6 +1156,22 @@ export function apply(ctx) {
     const fileish = (t) => /file|disk|draw/.test(t.name)
     if (level === 'owner') {
       const list = [...wecomTools]
+      if (canBrowser) list.push(...browserTools)
+      list.push(...video.ok)
+      list.push(...douyinTools)
+      return list
+    }
+    // admin（普通管理员私聊）：企微工具 + 受限的本机文件能力。
+    //
+    // 为什么 fileish 那批（wecom_send_file / wecom_disk / 画图）也跟着给：
+    // 老大这轮要的就是「管理员也能让机器人打本地文件和图片」，而这三个工具
+    // 执行时本来就有各自的开关（sendFileToUser、MCP 配没配）把关。
+    // 以前它们在挂载层就被滤掉了，导致「面板上明明开了 sendFileToUser=admin，
+    // 管理员却永远发不了文件」—— 开关形同虚设。
+    // 真正的边界（能碰哪个目录）在 src/fs/local.js 里，不在挂载层。
+    if (level === 'admin') {
+      const list = wecomTools.filter((t) => t.name !== 'wecom_mcp')
+      list.push(...localTools)
       if (canBrowser) list.push(...browserTools)
       list.push(...video.ok)
       list.push(...douyinTools)
@@ -1232,14 +1340,17 @@ export function apply(ctx) {
     guideDone: cfg.guideDone,
     accessMode: cfg.accessMode,
     admins: cfg.admins.length,
-    // 换过机器人就说一句，面板要显示给用户看 —— 不然他会以为「配置丢了」。
-    identitySwitch: switchNotice(cfg),
     vault: secrets.kind(),
     dataDir: DATA_DIR,
     // 自检：这三项以前只能靠翻 plugin.log 猜，面板上必须能直接看到
     video: videoSelfCheck(),
     asr: await asrSelfCheck(),
     browser: browserSelfCheck(),
+    // 本地文件那几档：面板要能一眼看出「我列的目录到底存不存在」。
+    // 目录不在了（盘没挂、路径打错）时界面上仍然有那一行，
+    // 但管理员发文件会一直失败 —— 这种「配了却不生效」最难自己查。
+    localFiles: localFsState(cfg),
+    localRoots: rootsOf(cfg).map((root) => describeRoot(root)),
   }))
 
   /** 看视频链路自检：模块找没找到 / 工具实际挂上几个 / ffmpeg 在不在 / yt-dlp 接没接上 / 附件服务可用否 */
@@ -1562,16 +1673,23 @@ export function apply(ctx) {
     let switched = null
     if (body.botId) {
       const want = String(body.botId).trim()
-      if (want && want !== cfg.botId) {
-        const from = cfg.botId
-        const cleared = clearIdentity({ ...cfg, botId: want }, { reason: `机器人从 ${from || '（未记录）'} 换成 ${want}` })
+      // 判断「是不是换了机器人」只许走 identityCheck —— 它跟启动时的 settleAtBoot
+      // 用同一套规则：identityOf 没记录过就等于「没有上一台」，不算切换。
+      // 这里原先自己写了一遍 `want !== cfg.botId`，只比 botId 一个字段，于是
+      // 「恢复出厂把 config.json 整个删了 → 重新填回同一台机器人」会从
+      // '' → aibX 被当成换机器人，把用户刚配好的东西又清一遍，还在概览顶上
+      // 挂一条永远消不掉的误报。判断写在两处，就一定会有两套说法。
+      const check = identityCheck({ botId: want, [IDENTITY_KEY]: cfg[IDENTITY_KEY] })
+      if (check.stale) {
+        const cleared = clearIdentity({ ...cfg, botId: want })
         cfg = saveConfig(cleared)
         const purge = clearIdentityData()
-        switched = { from, to: want, notice: switchNotice(cfg), purge }
-        log.warn(`换了机器人：${from || '（未记录）'} → ${want}。上一台的管理员、白名单、会话记录已清空，需要重新把自己加成主人。`)
+        switched = { from: check.from, to: want, purge }
+        log.warn(`换了机器人：${check.from} → ${want}。上一台的管理员、白名单、会话记录已清空，需要重新把自己加成主人。`)
         if (purge.failed.length) log.warn(`换机器人清数据时有几项没清掉：${purge.failed.join('；')}`)
-      } else if (want && !cfg[IDENTITY_KEY]) {
-        cfg = saveConfig({ ...cfg, [IDENTITY_KEY]: want })
+      } else if (!cfg[IDENTITY_KEY]) {
+        // 第一次记下这份配置属于哪台机器人（全新安装、恢复出厂后重填都走这里）。
+        cfg = saveConfig({ ...cfg, botId: want, [IDENTITY_KEY]: want })
       }
     }
     if (typeof body.secret === 'string' && body.secret.trim()) {
@@ -1581,7 +1699,7 @@ export function apply(ctx) {
     if (!cfg.enabled) cfg = saveConfig({ ...cfg, enabled: true })
     await stopConnection()
     const r = await startConnection()
-    return { ...r, ok: r.ok, switched, notice: switched?.notice || switchNotice(cfg) }
+    return { ...r, ok: r.ok, switched }
   })
   route('/disconnect', async () => { await stopConnection(); return { ok: true } })
   route('/logs', (req) => ({ ok: true, rows: recentLogs(300), debug: debugEnabled() }))
@@ -1625,6 +1743,60 @@ export function apply(ctx) {
     const body = await readBody(req).catch(() => ({}))
     return consolidator.run({ includeToday: body?.includeToday !== false, days: body?.days })
   })
+
+  // ---- 问答档案（每轮完整问答 + 思考节点 + 标签索引）----
+  // 和「记忆」分开：记忆是提炼过的结论，档案是原始过程。
+  // 档案是给「翻旧账」用的 —— 那件事当时怎么问的、它怎么想的。
+  route('/archive', (req) => {
+    const url = new URL(req.url, 'http://x')
+    return {
+      ok: true,
+      stats: archive.stats(),
+      months: archive.listMonths(),
+      tags: archive.listTags().slice(0, 200),
+      days: url.searchParams.get('month') ? archive.listDays(url.searchParams.get('month')) : [],
+    }
+  })
+  route('/archive/search', (req) => {
+    const url = new URL(req.url, 'http://x')
+    const tags = (url.searchParams.get('tags') || '').split(/[,，\s]+/).filter(Boolean)
+    const rows = archive.searchArchive({
+      q: url.searchParams.get('q') || '',
+      tags,
+      userId: url.searchParams.get('userId') || '',
+      from: url.searchParams.get('from') || '',
+      to: url.searchParams.get('to') || '',
+      limit: Number(url.searchParams.get('limit')) || 30,
+    })
+    // 搜索结果只给摘要：正文可能很长，点开才拉全文（见下一条路由）
+    return { ok: true, rows: rows.map((r) => ({ ...r, reasoning: (r.reasoning || []).slice(0, 8) })) }
+  })
+  route('/archive/round', (req) => {
+    const url = new URL(req.url, 'http://x')
+    const id = url.searchParams.get('id') || ''
+    const month = url.searchParams.get('month') || ''
+    const round = id ? archive.getRound(id, month) : null
+    return round ? { ok: true, round } : { ok: false, message: '没找到这一轮' }
+  })
+  // 某个人的全部轮次（跨会话、跨月）—— 跨会话回收要用。
+  // 和「记忆」的区别：记忆是提炼过的结论，这里是他跟这台机器人的完整往来。
+  route('/archive/of', (req) => {
+    const url = new URL(req.url, 'http://x')
+    const userId = url.searchParams.get('userId') || ''
+    if (!userId) return { ok: false, message: '要给 userId' }
+    const rows = archive.roundsOf(userId, {
+      limit: Number(url.searchParams.get('limit')) || 100,
+      from: url.searchParams.get('from') || '',
+      to: url.searchParams.get('to') || '',
+    })
+    return {
+      ok: true,
+      userId,
+      count: rows.length,
+      // 只给摘要，正文点开才拉
+      rows: rows.map((r) => ({ id: r.id, at: r.at, day: r.day, chatName: r.chatName, kind: r.kind, question: r.question, tags: r.tags, nodes: (r.nodes || []).length })),
+    }
+  })
   // 技能列表：跨会话共享，所以不按 chatId 过滤
   route('/skills', (req) => {
     const url = new URL(req.url, 'http://x')
@@ -1643,6 +1815,36 @@ export function apply(ctx) {
   route('/skills/delete', async (req) => {
     const body = await readBody(req)
     return { ok: skills.removeSkill(body.id) }
+  })
+  // 扫磁盘上的 SKILL.md —— 用户在自己机器上攒的技能不该靠手抄进来。
+  // 只扫不导入：扫出来的东西先给用户看，他挑哪条才导哪条。
+  route('/skills/scan', async (req) => {
+    const url = new URL(req.url, 'http://x')
+    const extra = (url.searchParams.get('dirs') || '').split(/[\n;]/).map((s) => s.trim()).filter(Boolean)
+    const found = scanSkills({
+      workspace: workspaceDirOf(getConfig()),
+      extraDirs: extra,
+    })
+    const existing = skills.listSkills().map((s) => s.name)
+    return { ok: true, rows: markExisting(found, existing), existing }
+  })
+  // 把扫到的（或用户挑的）导入技能库。批量：一次勾十条也要一次请求。
+  route('/skills/import', async (req) => {
+    const body = await readBody(req)
+    const list = Array.isArray(body.items) ? body.items : []
+    if (!list.length) return { ok: false, message: '没挑要导入的' }
+    const done = []
+    const skipped = []
+    for (const it of list) {
+      const name = String(it.name || '').trim()
+      const text = String(it.text || '').trim()
+      if (!name || !text) { skipped.push(name || '（没名字）'); continue }
+      const item = skills.importSkill({ name, text })
+      if (item) done.push(item)
+      else skipped.push(name)
+    }
+    log.info(`从磁盘导入技能：成功 ${done.length}，跳过 ${skipped.length}`)
+    return { ok: true, imported: done.length, skipped, items: done }
   })
   route('/skills/merge', async () => {
     // 手动触发一次整合：让模型看全量技能，判断哪些是同一件事
@@ -1745,6 +1947,29 @@ export function apply(ctx) {
     if (!id) return { ok: false, message: '没有 id' }
     pending.dropPending(kind, id)
     return { ok: true, items: pending.listPending() }
+  })
+  // ---- 人员映射：一个人的多个渠道账号（见 core/people.js）----
+  // 单渠道时这上面基本只有「一个人一个号」，但它决定了面板能不能把
+  // 两个号绑成一个人 —— 绑上之后记忆就通了。
+  route('/people', (req) => {
+    const url = new URL(req.url, 'http://x')
+    const q = url.searchParams.get('q') || ''
+    return { ok: true, rows: people.listPeople(q), stats: people.stats() }
+  })
+  route('/people/bind', async (req) => {
+    const body = await readBody(req)
+    const a = { channel: String(body.a?.channel || 'wecom').trim(), userId: String(body.a?.userId || '').trim() }
+    const b = { channel: String(body.b?.channel || 'wecom').trim(), userId: String(body.b?.userId || '').trim() }
+    if (!a.userId || !b.userId) return { ok: false, message: '两个 id 都要填' }
+    const r = people.bindPersona(a, b)
+    if (!r.ok) return r
+    log.info(`把 ${a.userId} 并进了 ${b.userId}（同一个人，记忆合并）`)
+    return { ...r, rows: people.listPeople(), stats: people.stats() }
+  })
+  route('/people/unbind', async (req) => {
+    const body = await readBody(req)
+    const r = people.unbind({ channel: String(body.channel || 'wecom').trim(), userId: String(body.userId || '').trim() })
+    return r.ok ? { ...r, rows: people.listPeople(), stats: people.stats() } : r
   })
   route('/admin/remove', async (req) => {
     const body = await readBody(req)
@@ -2004,14 +2229,146 @@ export function apply(ctx) {
     return { ok: true, message: `已经重置 ${n} 个会话映射（下次来消息会重开）` }
   })
 
-  /** 支持 /config 里包含的 mcp 结构化更新 */
+  // ---------- 一键重置 ----------
+  //
+  // 两档（用户定的）：
+  //   ① 清对话数据 —— 记忆、技能、聊天流水、进出记录、会话映射、待加名单、用量、附件
+  //   ② 恢复出厂   —— 上面全清，再加配置、机器人 secret、MCP 凭据、浏览器登录态、
+  //                   视频缓存、自定义人格、预回复图、日志。等于刚装好。
+  //
+  // 为什么不是一个「全清」按钮了事：
+  //   ①和②对用户的心智完全不同。①是「它不记得我了，但我配的东西还在」，
+  //   是常用操作，误点的代价是损失记忆；②是「重新装一遍」，点错了要重新走
+  //   引导向导、重配 MCP、重登 B 站。把两者塞进一个按钮，等于逼用户在最需要
+  //   冷静的时候做一个不可撤销的决定。
+  //
+  // 为什么必须先看清单（GET /reset/plan）再让点：
+  //   用户对「记忆」「技能」的体积没有概念 —— 可能 8 KB，也可能是 1.5 GB 的浏览器
+  //   登录态。不给体积就点，等于让他在不知道代价的情况下做不可撤销的事。
+  const clearers = {
+    memory: () => memory.clearAll(),
+    skills: () => skills.clearAll(),
+    chatlog: () => chatlog.clearAll(),
+    activity: () => { clearActivity(); flushLog() },
+    pending: () => pending.clearAll(),
+    people: () => people.clearAll(),
+    archive: () => archive.clearAll(),
+    usage: () => resetUsage(),
+    sessions: () => {
+      // 会话映射：内存 + sessions.json 一起清，再让 hub 把那批会话忘掉。
+      // 不清 hub 那半边的话，下次来消息 hub 还认得旧 sid，会接着往旧会话里写。
+      for (const [k] of sessionChat) { sessionChat.delete(k); mounted.delete(k) }
+      for (const sid of [...turnState.keys()]) turnState.delete(sid)
+      try { hub.forgetSessions() } catch {}
+      mapCache = null
+      mapCacheAt = 0
+    },
+    chatids: () => resetChatIdCache({ keepSeen: false, keepDisk: false }),
+    watermarks: () => { try { backfill.reset(); backfill.flush() } catch {} },
+    personas: () => { clearUserPersonas() },
+    config: () => {
+      // 配置：换成一份全新的 DEFAULTS。
+      //
+      // ⚠ 为什么不是先删文件再 loadConfig()：runReset 的契约是「先调 clearer 清内存，
+      //   再删磁盘」（顺序反了会被下一次落盘写回来）。所以 clearer 跑的时候
+      //   config.json 还在 —— 这时候 loadConfig() 读到的仍是旧配置，等于没清。
+      //   这里直接拿 DEFAULTS 覆盖内存，随后 runReset 删文件、factory 分支再
+      //   saveConfig 落一份干净的。三处配合起来才是「真的回到刚装好」。
+      cfg = saveConfig({ ...DEFAULTS })
+      secretCache = ''
+      mcpPool.clear()
+    },
+    browser: () => { try { browser.shutdown() } catch {} },
+  }
+
+  async function forgetCredentials() {
+    // 凭据不在数据目录里，只能一条条按 ref 删。
+    // 机器人 secret 一条；MCP 是「每个管理员 × 每个服务」一条 —— 管理员删光了
+    // 就没人可以拿来算 ref 了，所以要在清配置**之前**按名单走一遍。
+    const warns = []
+    const users = (cfg.admins || []).map((a) => a.userid).filter(Boolean)
+    for (const uid of users) {
+      for (const service of MCP_SERVICES.map((s) => s.id)) {
+        try { await secrets.unset(mcpRef(service, uid)) } catch (error) { warns.push(`${service}/${uid}（${error.message}）`) }
+      }
+    }
+    try { await secrets.unset(REF.secret) } catch (error) { warns.push(`机器人 secret（${error.message}）`) }
+    secretCache = ''
+    mcpPool.clear()
+    return warns
+  }
+
+  route('/reset/plan', async (req) => {
+    const url = new URL(req.url, 'http://x')
+    const tier = String(url.searchParams.get('tier') || 'chat')
+    if (!TIERS.some((t) => t.id === tier)) return { ok: false, message: `没有这一档：${tier}` }
+    return planReset({ dataDir: DATA_DIR, tier })
+  })
+
+  route('/reset/run', async (req) => {
+    const body = await readBody(req)
+    const tier = String(body?.tier || 'chat')
+    const t = TIERS.find((x) => x.id === tier)
+    if (!t) return { ok: false, message: `没有这一档：${tier}` }
+    // 确认词由前端给，这里再核一遍：不是防用户，是防「别的页面/脚本误发一个 POST
+    // 就把数据清了」—— 这个接口不可撤销，不能靠「谁会这么无聊」来兜底。
+    if (String(body?.confirm || '').trim() !== t.label) {
+      return { ok: false, message: `要确认才能清：请把确认框里写上「${t.label}」` }
+    }
+    log.warn(`一键重置：开始执行「${t.label}」`)
+    // 恢复出厂要断连：配置和 secret 都要没，进程里还挂着一个连通的 websocket
+    // 只会让下一句消息进来时用旧身份干活。
+    if (tier === 'factory') await stopConnection()
+    // ⚠ 凭据必须在 runReset **之前**清：清 MCP 凭据要按「每个管理员 × 每个服务」
+    //   算 ref，而 runReset 里的 config clearer 会把 admins 换成空的 —— 放到后面
+    //   再算就一条都算不出来，MCP 凭据会留在凭据库里，用户以为「恢复出厂」清干净了。
+    const warns = tier === 'factory' ? await forgetCredentials() : []
+    const result = runReset({ dataDir: DATA_DIR, tier, clearers, log })
+    if (tier === 'factory') {
+      cfg = saveConfig({ ...cfg })
+      result.credentials = warns.length ? { ok: false, message: warns.join('；') } : { ok: true }
+      log.warn('一键重置：已恢复出厂设置，需要重新走一遍引导向导（面板会自己刷新）')
+    }
+    return { ok: result.ok, tier, ...result, message: result.ok ? `已执行「${t.label}」` : `有 ${result.failed.length} 项没清掉` }
+  })
+
+  // 看一眼数据目录多大（面板上「一共能腾出多少」用）
+  route('/reset/size', () => {
+    try {
+      return { ok: true, ...sizeOfDir(DATA_DIR) }
+    } catch (error) {
+      return { ok: false, message: error.message }
+    }
+  })
+
+  /**
+   * 兜底路由：这个前缀下所有没注册的路径都落到这儿。
+   *
+   * 为什么文案要写这么长：
+   *   面板是**随插件版本一起**发的，可浏览器里那版面板可能比进程里的插件新
+   *   （刚更新完、还没重启）。这时面板会去调一个「代码里已经写了、但进程里没有」
+   *   的接口，用户看到的就是一句「没有这个接口」—— 会以为插件坏了、甚至怀疑
+   *   是自己点错了，而真正要做的只是重启插件。
+   *   把版本号一起吐出来，用户报问题时也有据可查。
+   */
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: PREFIX,
     handler: (req, res) => answer(res, () => {
+      // pathname 是 URL 编码后的（中文会变成 %E8%BF%99…），拿来给用户看太丑，
+      // 能解就解；解不出来（用户瞎敲的残缺编码）就用原文，不能因为解不开就 500。
       let path = ''
       try { path = new URL(req.url, 'http://x').pathname } catch {}
-      return { ok: false, message: `没有这个接口：${path}` }
+      let shown = path
+      try { shown = decodeURIComponent(path) } catch {}
+      log.debug(`面板调了一个不存在的接口：${shown}（插件版本 ${VERSION}）`)
+      return {
+        ok: false,
+        missing: true,
+        version: VERSION,
+        message: `插件里没有 ${shown} 这个接口（当前版本 ${VERSION}）。`
+          + '面板通常跟着插件一起更新，出现这个多半是插件刚换过代码、但还没重启 —— 重启一下插件再试。',
+      }
     }),
   }), 'wecom-bot: 兜底路由')
 
@@ -2019,9 +2376,18 @@ export function apply(ctx) {
     const userid = String(body.userid || '').trim()
     if (!userid) throw new Error('要填 userid')
     if (cfg.admins.some((a) => a.userid === userid)) throw new Error('这个 userid 已经在管理员里了')
-    // 「第一个管理员默认是主人」这个决定放在这里 —— 新增的那一刻裁决一次。
-    // 不放在 normalize 里：那样每次读配置都会重新裁决，主人就永远删不掉。
-    const role = body.role === 'owner' && !cfg.admins.some((a) => a.role === 'owner') ? 'owner' : 'admin'
+    // 第一个管理员自动是主人 —— 否则没人能拿到主人档位。
+    //
+    // 这里原来写的是 `body.role === 'owner' && 还没有主人`，要求**调用方显式点名**，
+    // 而面板的「加管理员」卡片和引导向导都不传 role（它们的文案还写着「第一个是
+    // 主人档」）。结果就是：全新装完，加进去的人是 admin，owner 一个都没有 ——
+    // 主人档位的工具（碰本机文件、开浏览器）谁也拿不到，界面上还看不出为什么。
+    // 现在只认「还没有主人」这一个条件，谁先来谁是主人；已经有主人时再加人一律
+    // admin（升主人走 /admin/update，那里会负责把原来的主人降级）。
+    //
+    // 裁决只发生在「新增」这一刻，不放进 normalize：那样每次读配置都会重新裁决，
+    // 主人就永远删不掉（删完立刻被提回来）。
+    const role = cfg.admins.some((a) => a.role === 'owner') ? 'admin' : 'owner'
     cfg.admins.push({ userid, name: String(body.name || '').trim(), role, addedAt: Date.now(), mcp: {}, quotaTokens: 0 })
     return cfg
   }

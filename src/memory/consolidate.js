@@ -64,9 +64,9 @@ export function createConsolidator({ dsh, getConfig, log }) {
       enabled: !!cfg.features.memory,
       auto: cfg.memory?.autoDistill !== false,
       mode: cfg.memory?.mode === 'flexible' ? 'flexible' : 'scheduled',
-      times: cfg.memory?.distillTimes || ['17:00'],
-      flexIdleSec: cfg.memory?.flexIdleSec ?? 180,
-      flexMinGapSec: cfg.memory?.flexMinGapSec ?? 900,
+      times: cfg.memory?.distillTimes || ['16:00'],
+      flexIdleSec: cfg.memory?.flexIdleSec ?? 60,
+      flexMinGapSec: cfg.memory?.flexMinGapSec ?? 300,
       model: model ? `${model.provider} / ${model.model}` : '',
       modelFromConfig: !!(cfg.model && cfg.model.provider),
       lastError,
@@ -193,8 +193,8 @@ export function createConsolidator({ dsh, getConfig, log }) {
   async function tickFlexible(cfg) {
     const now = Date.now()
     if (!lastActivityAt) return                                   // 还没聊过
-    if (now - lastActivityAt < (cfg.memory.flexIdleSec ?? 180) * 1000) return       // 还没静默够
-    if (now - lastFlexTriggeredAt < (cfg.memory.flexMinGapSec ?? 900) * 1000) return // 离上次太近
+    if (now - lastActivityAt < (cfg.memory.flexIdleSec ?? 60) * 1000) return       // 还没静默够
+    if (now - lastFlexTriggeredAt < (cfg.memory.flexMinGapSec ?? 300) * 1000) return // 离上次太近
     const r = await run({ includeToday: true })
     if (r.ok || r.attempted) lastFlexTriggeredAt = now
     // 无论结果如何都清水位：失败也不周期性重试（欠费时每 10 分钟调一次模型同样是烧钱）
@@ -208,7 +208,7 @@ export function createConsolidator({ dsh, getConfig, log }) {
     const now = new Date()
     const mins = now.getHours() * 60 + now.getMinutes()
     const runs = st.runs || {}
-    const due = (cfg.memory?.distillTimes || ['17:00']).filter((t) => {
+    const due = (cfg.memory?.distillTimes || ['16:00']).filter((t) => {
       const [hh, mm] = String(t).split(':').map(Number)
       return mins >= hh * 60 + mm && runs[t] !== today
     })

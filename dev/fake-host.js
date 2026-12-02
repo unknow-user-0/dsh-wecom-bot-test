@@ -37,9 +37,15 @@ export function createFakeHost(opts = {}) {
     get(name) { return services[name] || null },
     provide() {},
     // ---- webServer ----
+    // ⚠ 必须跟真宿主一样区分 exact / prefix：真宿主的匹配是
+    //   `exact.get(pathname)` 先查，再遍历 prefix（且要求 `pathname === prefix
+    //    || pathname.startsWith(prefix + '/')`，**注意外加的那个斜杠**，所以
+    //   prefix 本身不会命中自己的前缀规则）。
+    //   以前这里不分 kind 一律精确匹配 → 兜底路由永远轮不到，
+    //   「调一个不存在的接口，看它怎么说」这种测试根本测不到真身。
     webServer: {
       register(route) {
-        routes.set(route.path, route)
+        routes.set(route.path, { ...route, kind: route.kind || 'exact' })
         return () => routes.delete(route.path)
       },
     },
@@ -151,15 +157,44 @@ export function createFakeHost(opts = {}) {
     }
   }
 
+  // 按真宿主的规则找路由（@deepseek-ai/dsh-host-webserver/src/index.ts 的 match）：
+  //   exact 先查 pathname 原文；没有再遍历 prefix，且要求
+  //   `pathname === prefix || pathname.startsWith(prefix + '/')` —— 注意那个外加的
+  //   斜杠：prefix 本身不会命中自己的前缀规则。
+  // 两者都没有才是「没有这个接口」。
+  //
+  // 早先这里只做 `routes.get(name)` 精确查表，于是插件注册的兜底 prefix 路由
+  // 永远轮不到，「调一个不存在的接口看看它说什么」这类测试根本测不到真身
+  // （实测拿到的是假宿主的 'no route ...'，不是插件自己的话）。
+  function matchRoute(name) {
+    const exact = routes.get(name)
+    if (exact && exact.kind !== 'prefix') return exact
+    let best = null
+    for (const r of routes.values()) {
+      if (r.kind !== 'prefix') continue
+      const p = r.path
+      if (name !== p && !name.startsWith(p + '/')) continue
+      if (!best || p.length > best.path.length) best = r
+    }
+    return best
+  }
+
   return {
     ctx, routes, sessions, variables, tools, restricts, createCalls, log, listeners,
     get service() { return services },
     /** 测试用：后注入/替换服务（比如临时把 llm 换成一个会抛错的假货） */
     inject(name, value) { services[name] = value; ctx[name] = value },
     callRoute(path, body) {
-      const r = routes.get(path)
+      // 按路径名查路由，查询串留给 handler 自己用（真宿主就是这么匹配的：
+      // src/host.js 里 route('/memory') 是精确路径，但客户端调的是 /memory?q=xx，
+      // 面板能按关键词搜记忆就说明查询串不参与匹配）。
+      // 早先这里拿整个 path 去 get，带 ? 的调用一律报「没有这个接口」——
+      // 于是「接口存在」这类断言全绿，实际功能一次都没被测到。
+      let name = path
+      try { name = new URL('http://x' + path).pathname } catch {}
+      const r = matchRoute(name)
       if (!r) return Promise.resolve({ ok: false, message: 'no route ' + path })
-      const req = { url: 'http://x' + path, ...(body ? {} : {}) }
+      const req = { url: 'http://x' + path }
       if (body) req[Symbol.asyncIterator] = async function* () { yield Buffer.from(JSON.stringify(body)) }
       else req[Symbol.asyncIterator] = async function* () {}
       return new Promise((resolve) => {

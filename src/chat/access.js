@@ -31,9 +31,10 @@ export function groupInAllow(cfg, chatId) {
 /**
  * 判断这条消息能不能处理
  *
- * 档位（level）只有两个：
+ * 档位（level）有三档：
  *   owner  — 主人的私聊，完整工具（能碰本机文件、开浏览器）
- *   social — 其他所有人（群聊、管理员私聊、白名单私聊），只有社交工具
+ *   admin  — 普通管理员私聊，企微工具 + 受限的本机文件能力（只能碰主人列的目录）
+ *   social — 其他人（群聊、白名单私聊），只有社交工具
  *
  * 注意这里必须区分 owner / admin 两种角色：admins 数组里两个角色都有，
  * 以前只判「是不是在 admins 里」就给 owner 档 —— 等于把一个普通管理员
@@ -50,8 +51,8 @@ export function checkAccess(cfg, chat) {
   // 主人永远放行（单聊）
   if (chat.kind === 'dm' && owner) return { allowed: true, reason: '主人', level: 'owner', admin }
 
-  // 普通管理员：能聊、但只有社交档位
-  if (chat.kind === 'dm' && admin) return { allowed: true, reason: '管理员', level: 'social', admin }
+  // 普通管理员：能聊，档位是 admin（本机文件只在主人允许的目录里）
+  if (chat.kind === 'dm' && admin) return { allowed: true, reason: '管理员', level: 'admin', admin }
 
   if (cfg.accessMode === 'open') {
     return { allowed: true, reason: '开放模式', level: 'social', admin }

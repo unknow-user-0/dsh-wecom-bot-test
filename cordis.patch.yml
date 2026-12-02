@@ -64,13 +64,38 @@
             name: '@deepseek-ai/dsh-tool-jobs'
           - id: tool-schedule
             name: '@deepseek-ai/dsh-tool-schedule'
+    - id: preset-wecom-admin
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: wecom-admin
+        name: 企业微信 · 管理员
+        description: 普通管理员私聊：人格 + 企微工具 + 受限的本机文件能力（只能在允许的目录里）
+        order: 71
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: "{{wecom_persona}}\\n\\n{{wecom_rules_admin}}\\n\\n{{wecom_context}}"
+              complete: true
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
     - id: preset-wecom-social
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: wecom-social
         name: 企业微信 · 群聊
         description: 群里和白名单成员私聊时用：人格 + 只有企微社交工具，没有任何电脑操作能力
-        order: 71
+        order: 72
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'

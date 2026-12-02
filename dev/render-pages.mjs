@@ -23,6 +23,11 @@ const STATE = {
   ready: true, setupDone: true, guideDone: true, accessMode: 'whitelist', admins: 1,
   // 视频浏览自检：故意给「没装 yt-dlp」，让安装说明这条分支也被渲染测试覆盖
   video: { state: 'ok', ytdlp: { ok: false, path: '', set: false, reason: '没找到 yt-dlp' } },
+  localFiles: { mode: 'roots', roots: ['C:\\Users\\Haha\\Documents', 'D:\\不存在的盘\\资料'], allowed: true, canWrite: false },
+  localRoots: [
+    { path: 'C:\\Users\\Haha\\Documents', exists: true, isDir: true },
+    { path: 'D:\\不存在的盘\\资料', exists: false, isDir: false, code: 'ENOENT' },
+  ],
   vault: 'host', dataDir: 'C:\\Users\\Haha\\.dsh\\plugins-data\\wecom-bot',
 }
 const SERVICES = [
@@ -47,7 +52,10 @@ const CONFIG = {
   workspaceDir: 'C:\\Users\\Haha\\WeComBot\\chats',
   merge: { enabled: true, waitSec: 2.5, maxSec: 8, groupWaitSec: 5, groupMaxSec: 15, placeholderOn: true, placeholder: 'emmm...' },
   longTasks: false,
-  features: { browser: 'admin', memory: true, sendFileToUser: 'admin' },
+  features: { browser: 'admin', memory: true, sendFileToUser: 'admin', localFiles: 'roots' },
+  // 一个真存在的目录 + 一个故意不存在的：面板要把「这个目录现在不在了」渲染出来，
+  // 那条红字是用户唯一能自己发现「配了却不生效」的地方，不能只靠肉眼猜。
+  localFileRoots: ['C:\\Users\\Haha\\Documents', 'D:\\不存在的盘\\资料'],
   quota: { enabled: true, unit: 'million', globalDailyTokens: 50_000_000, perChatDailyTokens: 5_000_000, adminsUnlimited: true, burstPerMinute: 30 },
   model: { provider: '', model: '', reasoningEffort: 'low' },
   persona: { current: 'default' },
@@ -55,6 +63,9 @@ const CONFIG = {
   speakUp: { enabled: false, idleMinutes: 120, minIntervalMinutes: 90, maxIntervalMinutes: 240, maxPerDay: 4, awakeFrom: 8, awakeTo: 23, nudge: true },
   imageGen: { enabled: false, provider: 'openai', baseUrl: '', model: '', size: '1024x1024', stylePrompt: '', apiKey: '', custom: { method: 'POST', url: '', bodyType: 'json', responsePath: '', params: [] } },
   history: { enabled: true },
+  // 定时模式的「几点整理」框用的是这套值。默认模式是 flexible（没有这个框），
+  // 测试里会先点一下「定时（固定时间点）」把它切出来。
+  memory: { autoDistill: true, mode: 'flexible', distillTimes: ['16:00'], flexIdleSec: 60, flexMinGapSec: 300 },
 }
 const ROUTES = {
   '/state': STATE,
@@ -139,6 +150,20 @@ const ROUTES = {
     job: null,
   } },
   '/deps/download/status': { ok: true, job: null },
+  // 「清数据」那张卡：故意给一份「有东西可清」的清单 —— 空清单只渲染「没有可清的东西」，
+  // 看不出面板到底有没有把清单画出来。
+  '/reset/plan': { ok: true, tier: 'chat', root: 'C:\\Users\\Haha\\.dsh\\plugins-data\\wecom-bot', exists: true,
+    items: [
+      { key: 'memory', label: '记忆', files: 2, bytes: 8285, size: '8.1 KB', paths: ['memory.json', 'memory-distill.json'] },
+      { key: 'chatlog', label: '聊天流水', files: 1, bytes: 4096, size: '4.0 KB', paths: ['chatlog'] },
+      { key: 'sessions', label: '会话映射', files: 1, bytes: 1037, size: '1.0 KB', paths: ['sessions.json'] },
+    ],
+    totalBytes: 13418, totalFiles: 4, totalSize: '13.1 KB',
+    keep: [
+      { label: '凭据库里的机器人 secret 与 MCP 凭据', note: '第二档会一并清掉；第一档不动。' },
+      { label: '~/.dsh/asr.json（语音服务配置）', note: '不属于本插件。' },
+    ] },
+  '/reset/size': { ok: true, bytes: 1660944384, files: 4210, size: '1.55 GB' },
   // 向导要真往前走，前几步的提交接口必须回 ok —— 不然点「保存并连接」拿到失败，
   // setStep 不执行，就永远停在第一步，后面几步等于没测。
   '/connect': { ok: true },
@@ -210,7 +235,7 @@ async function main() {
     const need = {
       '连接': ['跑起来了吗', '机器人凭据', '会话映射', '按 token 算', '最近动静'],
       '用户': ['管理员列表', '主人私聊长任务档位', '准入模式'],
-      '自我': ['选人格', '新建一份', '记忆库', '名牌'],
+      '自我': ['选人格', '新建一份', '记忆库', '名牌', '清数据'],
     }
     for (const [label, keys] of Object.entries(need)) {
       const f = readFileSync(join(OUT, label + '.html'), 'utf8')
@@ -227,6 +252,10 @@ async function main() {
         ['两个名字不一致时提示改哪边', f.includes('跟你上面填的不一样')],
         ['卡片标题就叫「名牌」', f.includes('<h3 >名牌<')],
         ['旧文案「门牌」已清除', !f.includes('门牌')],
+        // 老大说这张卡是废话，删了 —— 别再被谁「好心」加回来。
+        // 信息本身没丢：它想讲的「名牌 ≠ 本人」在 personas.js 的系统提示里，
+        // 那张卡只是把同一件事在面板上又说了一遍。
+        ['「人格和名牌的关系」那张说明卡已删除', !f.includes('人格和名牌的关系')],
         // 「用这个」是把残留窗口关上的那个按钮：光提示用户去改，多数人不会动。
         ['有不一致时给「用这个」按钮', f.includes('>用这个<')],
         // 残留那件事必须在面板上讲明，否则用户看到「花 你好」会以为插件有 bug。
@@ -237,6 +266,296 @@ async function main() {
       for (const [name, ok] of checks) {
         if (ok) console.log('  ✅ 名牌：' + name)
         else { console.log('  ❌ 名牌：' + name); bad++ }
+      }
+
+      // 问答档案卡：这是「完整记录每轮问答 + 思路节点 + 按日期和标签索引」
+      // 那套东西的入口。它和「记忆库」是两件事，不能合并 ——
+      // 记忆是提炼过的结论，档案是原始过程，混在一起用户就分不清
+      // "它记得" 和 "它当时想过" 了。
+      {
+        const ak = [
+          ['有「问答档案」这张卡', f.includes('问答档案')],
+          ['有按内容搜的框', f.includes('按内容搜')],
+          ['有按标签筛的框', f.includes('标签（逗号隔开）')],
+          ['说明了按月分文件 + 建索引', f.includes('按月分文件') || f.includes('按日期和标签建索引')],
+          ['强调了档案只增不删', f.includes('档案只增不删')],
+          ['和记忆库是分开的两张卡', f.includes('问答档案') && f.includes('记忆库')],
+        ]
+        for (const [name, ok] of ak) {
+          if (ok) console.log('  ✅ 问答档案：' + name)
+          else { console.log('  ❌ 问答档案：' + name); bad++ }
+        }
+      }
+
+      // 技能卡上那个「从磁盘导入」入口：它解决了「用户早就有一堆 SKILL.md
+      // 却只能在面板上一条条手抄」的问题。入口本身必须在，扫出来的预览框
+      // 也得有地方放 —— 否则点了按钮什么都不会出现。
+      {
+        const ks = [
+          ['技能卡上有「从磁盘导入」按钮', f.includes('从磁盘导入')],
+          ['还留着「手动加一条」', f.includes('手动加一条')],
+          ['说明没写成「只有提炼才能学到」', !f.includes('还没学会任何做法。整理过几次之后会出现在这里。') || f.includes('从磁盘导入')],
+        ]
+        for (const [name, ok] of ks) {
+          if (ok) console.log('  ✅ 技能导入：' + name)
+          else { console.log('  ❌ 技能导入：' + name); bad++ }
+        }
+      }
+
+      // 人员映射卡：这是「同一个人的多个渠道账号绑成一个」的入口。
+      // 它必须说清「绑错等于把两个人的记忆并到一起」—— 这句话是这张卡
+      // 唯一的刹车，删了它，用户会以为绑定只是改个名字。
+      {
+        // 这张卡在「用户」页，不在「自我」页 —— 得读对文件，
+        // 读错了就会像刚才那样 6 条全红（f 还指在上一张卡的文件上）。
+        const pu = readFileSync(join(OUT, '用户.html'), 'utf8')
+        const pk = [
+          ['有「人员映射」这张卡', pu.includes('人员映射')],
+          ['有「绑成一个人」按钮', pu.includes('>绑成一个人<')],
+          ['讲了绑定是显式动作（不是自动猜）', pu.includes('绑之前先确认')],
+          ['讲了绑错会把两个人的记忆并到一起', pu.includes('两个人的记忆并到一起')],
+          ['有「只看有多个号的」筛选', pu.includes('只看有多个号的')],
+          ['写明了「一个 id 一个记忆文件」', pu.includes('一个 id 一个记忆文件')],
+        ]
+        for (const [name, ok] of pk) {
+          if (ok) console.log('  ✅ 人员映射：' + name)
+          else { console.log('  ❌ 人员映射：' + name); bad++ }
+        }
+      }
+
+      // 「几点整理」这个框。它踩过的坑值得单独测：
+      //   以前每敲一个字就写进配置，而配置清洗只收 HH:MM —— 敲 "9" 立刻被丢掉、
+      //   框里弹回默认值，用户的手还没离开键盘，自己刚打的字就没了。
+      //   现在敲的过程中只改草稿，写成一个真时间点（或离开焦点）才落库。
+      //   这段必须真敲一遍才测得到：静态 HTML 里看不出「敲完会不会被弹回去」。
+      {
+        const root5 = mini.createRoot(Page, {})
+        await root5.run()
+        const selfTab = findByText(root5.getTree(), '自我').find((n) => n.type === 'button')
+        if (!selfTab) { console.log('  ❌ 找不到「自我」标签'); bad++ }
+        let t5 = await root5.act(() => selfTab.props.onClick())
+
+        // 默认是灵活模式 → 页面上根本没有这个框。先切到定时。
+        let selNode = null
+        {
+          const w = (n) => {
+            if (!n || selNode) return
+            if (Array.isArray(n)) { n.forEach(w); return }
+            if (typeof n !== 'object') return
+            if (n.type === 'select' && n.props?.onChange) selNode = n
+            ;(n.kids || []).forEach(w)
+          }
+          w(t5)
+        }
+        if (!selNode) { console.log('  ❌ 找不到「整理节奏」下拉'); bad++ }
+        else {
+          t5 = await root5.act(() => selNode.props.onChange({ target: { value: 'scheduled' } }))
+
+          // 按 placeholder 认那个框：整页只有它写着默认整理时间。
+          // 早先用「value 里带冒号」找过，结果先命中了上面那些空搜索框，
+          // 拿到的根本不是这个框 —— 查找条件得唯一。
+          const findTime = (tree) => {
+            let found = null
+            const w = (n) => {
+              if (!n || found) return
+              if (Array.isArray(n)) { n.forEach(w); return }
+              if (typeof n !== 'object') return
+              if (n.type === 'input' && n.props?.placeholder === '16:00' && n.props?.onChange) found = n
+              ;(n.kids || []).forEach(w)
+            }
+            w(tree)
+            return found
+          }
+          const valueOf = (tree) => {
+            const n = findTime(tree)
+            return n ? String(n.props?.value ?? '') : null
+          }
+
+          const ti = findTime(t5)
+          if (!ti) { console.log('  ❌ 切到定时模式后没出现「几点整理」输入框'); bad++ }
+          else {
+            // 每条断言都在「当时那一刻」就把值抓下来。以前写成最后统一取值，
+            // 报错信息里印的是循环末尾的现场，跟失败的那一条根本对不上。
+            const checks = []
+            const see = (name, want) => checks.push([name, valueOf(t5), want])
+            see('初始显示配置里的 16:00', '16:00')
+
+            // ① 敲一个不完整的时间 —— 框里必须留住这个字，不能立刻弹回去
+            t5 = await root5.act(() => ti.props.onChange({ target: { value: '9' } }))
+            see('敲到一半不会被弹回原值', '9')
+
+            // ② 写完整以后，框里显示的还是「你写的那个」，不替你改写 ——
+            //    输入过程中挪字会把光标顶跑。归一留到离开焦点时做。
+            t5 = await root5.act(() => findTime(t5).props.onChange({ target: { value: '9:00' } }))
+            see('写完整后框里还是 9:00', '9:00')
+
+            // ③ 两段式输入（9:3 → 9:30）：中途不许被重置
+            t5 = await root5.act(() => findTime(t5).props.onChange({ target: { value: '9:3' } }))
+            see('只写了 9:3 也先留住', '9:3')
+            t5 = await root5.act(() => findTime(t5).props.onChange({ target: { value: '9:30' } }))
+            see('补齐成 9:30 也留着', '9:30')
+
+            // ④ 离开焦点才收口：半成品被认成 09:30，不会悄悄丢掉
+            const ti4 = findTime(t5)
+            if (ti4?.props?.onBlur) {
+              t5 = await root5.act(() => ti4.props.onBlur())
+              see('离开焦点后归一成 09:30', '09:30')
+            } else { checks.push(['离开焦点后归一成 09:30', null, '09:30']) }
+
+            // ⑤ 乱写一串字母：不能假装存上了，要有一句红字提醒
+            t5 = await root5.act(() => findTime(t5).props.onChange({ target: { value: 'abc' } }))
+            checks.push(['乱写字母时给红字提醒', toHtml(t5).includes('这串里没有能认的时间点') ? '有' : '没有', '有'])
+
+            for (const [name, got, want] of checks) {
+              if (got === want) console.log('  ✅ 整理时间：' + name)
+              else { console.log('  ❌ 整理时间：' + name + '（框里是 ' + JSON.stringify(got) + '）'); bad++ }
+            }
+          }
+        }
+
+        // 灵活模式那两个秒数框。它们踩的是同一个坑的另一种形态：
+        // 以前 onChange 直接写配置，而配置清洗要求 >= 30 —— 用户按退格把
+        // 「60」删成空串的那一刻就被 60 填回去，数字根本改不掉。
+        // 现在空串是「正在写」，只有写出纯数字才落库。
+        let sel2 = null
+        {
+          const w = (n) => {
+            if (!n || sel2) return
+            if (Array.isArray(n)) { n.forEach(w); return }
+            if (typeof n !== 'object') return
+            if (n.type === 'select' && n.props?.onChange) sel2 = n
+            ;(n.kids || []).forEach(w)
+          }
+          w(t5)
+        }
+        if (!sel2) { console.log('  ❌ 找不到「整理节奏」下拉（切回灵活用）'); bad++ }
+        else {
+          t5 = await root5.act(() => sel2.props.onChange({ target: { value: 'flexible' } }))
+          // 两个秒数框：按 inputMode 认，页面上只有这两个。
+          const secBoxes = (tree) => {
+            const out = []
+            const w = (n) => {
+              if (!n) return
+              if (Array.isArray(n)) { n.forEach(w); return }
+              if (typeof n !== 'object') return
+              if (n.type === 'input' && n.props?.inputMode === 'numeric' && n.props?.onChange) out.push(n)
+              ;(n.kids || []).forEach(w)
+            }
+            w(tree)
+            return out
+          }
+          const boxes = secBoxes(t5)
+          if (boxes.length !== 2) { console.log('  ❌ 灵活模式应该有两个秒数框，实际 ' + boxes.length + ' 个'); bad++ }
+          else {
+            const fc = []
+            const refresh = () => secBoxes(t5)
+            const valAt = (i) => String((refresh()[i] || {}).props?.value ?? '')
+
+            fc.push(['两个框初始是 60 和 300', valAt(0) === '60' && valAt(1) === '300', true])
+
+            // ① 按退格清空：必须留住空串，不能被默认值填回去
+            t5 = await root5.act(() => refresh()[0].props.onChange({ target: { value: '' } }))
+            fc.push(['清空后留在空串（不会被填回 60）', valAt(0) === '', true])
+
+            // ② 继续敲 3（还没敲完 300）—— 同样不许被重置
+            t5 = await root5.act(() => refresh()[0].props.onChange({ target: { value: '3' } }))
+            fc.push(['敲到一半的 3 也留着', valAt(0) === '3', true])
+
+            // ③ 敲成 300：立刻落库，框里显示 300
+            t5 = await root5.act(() => refresh()[0].props.onChange({ target: { value: '300' } }))
+            fc.push(['敲成 300 后显示 300', valAt(0) === '300', true])
+
+            // ④ 写个太小的数（5）—— 落库时夹到下限 30，但框里仍然是用户写的 5，
+            //    直到离开焦点才归一。替换用户正在写的字会把光标顶跑。
+            t5 = await root5.act(() => refresh()[0].props.onChange({ target: { value: '5' } }))
+            const afterSmall = valAt(0)
+            fc.push(['写 5 时框里还是 5（不擅自改写）', afterSmall === '5', true])
+
+            // ⑤ 离开焦点：归一成夹好下限的 30
+            const b0 = refresh()[0]
+            if (b0?.props?.onBlur) {
+              t5 = await root5.act(() => b0.props.onBlur())
+              fc.push(['离开焦点后归一成 30（下限）', valAt(0) === '30', true])
+            } else fc.push(['离开焦点后归一成 30（下限）', null, true])
+
+            // ⑥ 写字母：不许假装存上。提示是在离开焦点时才给的
+            //    （敲字过程中不弹红/黄条，否则每按一个键都闪一下）。
+            t5 = await root5.act(() => refresh()[0].props.onChange({ target: { value: 'abc' } }))
+            fc.push(['写字母时框里留着他写的 abc', valAt(0) === 'abc', true])
+            const b1 = refresh()[0]
+            if (b1?.props?.onBlur) {
+              t5 = await root5.act(() => b1.props.onBlur())
+              fc.push(['离开焦点时说「这个不是秒数」', toHtml(t5).includes('这个不是秒数'), true])
+              fc.push(['没写成数就还回原来的 30', valAt(0) === '30', true])
+            } else {
+              fc.push(['离开焦点时说「这个不是秒数」', null, true])
+              fc.push(['没写成数就还回原来的 30', null, true])
+            }
+
+            for (const [name, got, want] of fc) {
+              if (got === want) console.log('  ✅ 灵活秒数：' + name)
+              else { console.log('  ❌ 灵活秒数：' + name + '（框里是 ' + JSON.stringify(got) + '）'); bad++ }
+            }
+          }
+        }
+      }
+
+      // 「清数据」那张卡：两档、清单、确认框、不可撤销的提示，缺一样都是危险
+      const z = [
+        ['两个档位按钮都在', f.includes('>清对话数据<') && f.includes('>恢复出厂设置<')],
+        ['说明里写了不可撤销', f.includes('不可撤销')],
+        ['列出了要清的项（记忆）', f.includes('>记忆<')],
+        ['给了总体积', f.includes('13.1 KB')],
+        ['给了数据目录总体积', f.includes('1.55 GB')],
+        ['说明了不会动什么', f.includes('不会动')],
+        ['要输入确认词', f.includes('把「清对话数据」写进去才能点')],
+        ['有确认输入框', f.includes('placeholder="清对话数据"')],
+        ['没填确认词时按钮是禁用的', f.includes('disabled=""') || f.includes('disabled')],
+      ]
+      for (const [name, ok] of z) {
+        if (ok) console.log('  ✅ 清数据：' + name)
+        else { console.log('  ❌ 清数据：' + name); bad++ }
+      }
+
+      // 管理员卡片的两处文案：标题不带「（N）」，展开按钮叫「个人配置」。
+      // 前者是老大明确说别扭（「（1）」在中文里像页码），后者是因为
+      // 展开区里除了 MCP 还有改身份，只叫「配置 MCP」会让人以为不能改别的。
+      {
+        const u = readFileSync(join(OUT, '用户.html'), 'utf8')
+        const uc = [
+          ['标题不带「（N）」', u.includes('<h3 >管理员列表<') && !u.includes('管理员列表（')],
+          ['展开按钮叫「个人配置」', u.includes('>个人配置<')],
+          ['旧按钮名「配置 MCP」已清除', !u.includes('配置 MCP')],
+          ['向导里也改叫「个人配置」', !u.includes('点「配置 MCP」')],
+        ]
+        for (const [name, ok] of uc) {
+          if (ok) console.log('  ✅ 管理员卡：' + name)
+          else { console.log('  ❌ 管理员卡：' + name); bad++ }
+        }
+
+        // 展开区的内容默认是收起来的，静态页里根本不存在 ——
+        // 得真点一下「个人配置」才能验证。顺带验证了点击本身没坏。
+        const root4 = mini.createRoot(Page, {})
+        await root4.run()
+        const usersTab = findByText(root4.getTree(), '用户').find((n) => n.type === 'button')
+        if (usersTab) await root4.act(() => usersTab.props.onClick())
+        const opener = findByText(root4.getTree(), '个人配置').find((n) => n.type === 'button')
+        if (!opener) { console.log('  ❌ 找不到「个人配置」按钮'); bad++ }
+        else {
+          const t = await root4.act(() => opener.props.onClick())
+          const uh = toHtml(t)
+          const uo = [
+            // 按钮改名后，展开区得自己说明白这块是配 MCP 的，
+            // 否则一排服务标签没头没尾。
+            ['展开区有「MCP 服务」小标题', uh.includes('MCP 服务')],
+            ['展开区还能改身份', uh.includes('设为主人') || uh.includes('降为管理员')],
+            ['展开后按钮变「收起」', uh.includes('>收起<')],
+          ]
+          for (const [name, ok] of uo) {
+            if (ok) console.log('  ✅ 管理员卡：' + name)
+            else { console.log('  ❌ 管理员卡：' + name); bad++ }
+          }
+        }
       }
     }
     // 「最近动静」是只读回看，不是配置项，必须压在最后 ——
@@ -295,6 +614,29 @@ async function main() {
     const iLogin = f.indexOf('视频站登录'), iState = f.indexOf('现在的状态'), iAsr = f.indexOf('语音转文字（ASR）')
     if (!(iLogin >= 0 && iLogin < iState && iState < iAsr)) { console.log('  ❌ 视频浏览顺序不对（应为 登录 → 状态 → ASR）'); bad++ }
     else console.log('  ✅ 视频浏览顺序：登录 → 状态 → ASR')
+  }
+
+  // 「本地文件」卡：三档 + 目录表 + 「这个目录不在了」的红字。
+  // 最后那条尤其要守：目录失效时界面上还留着那一行、开关也开着，
+  // 管理员发文件会一直失败，而主人看不出哪里错了。
+  {
+    const f = readFileSync(join(OUT, '功能.html'), 'utf8')
+    const must = [
+      ['本地文件', '本地文件卡'],
+      ['谁都不能用', 'off 档'],
+      ['只能在指定目录', 'roots 档'],
+      ['全盘', 'all 档'],
+      ['C:\\Users\\Haha\\Documents', '目录表里的路径'],
+      ['这个目录现在不在了', '目录失效的红字提示'],
+      ['还没允许任何目录', '空目录表时不要误导'],
+    ]
+    for (const [needle, what] of must) {
+      if (!f.includes(needle)) {
+        // 空目录表那句只有在表为空时才出现，这个桩里表不空 —— 不算失败。
+        if (needle === '还没允许任何目录') { console.log(`  ⏭  跳过：${what}（这个桩里目录表非空）`); continue }
+        console.log(`  ❌ 功能页缺了：${what}（找不到「${needle}」）`); bad++
+      } else console.log(`  ✅ 功能页有：${what}`)
+    }
   }
 
   // 「依赖」页：三样必须都在，每样都要有三个按钮，标题不许再带括号解释。

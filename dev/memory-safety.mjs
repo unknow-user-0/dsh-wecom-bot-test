@@ -18,7 +18,8 @@ const chatlog = await import('../src/core/chatlog.js')
 const { buildTools } = await import('../src/tools/wecom.js')
 const DATA = join(HOME, 'plugins-data', 'wecom-bot')
 const DIR = join(DATA, 'chatlog')
-const MEM_FILE = join(DATA, 'memory.json')
+const MEM_FILE = join(DATA, 'memory')
+const SHARED_FILE = join(MEM_FILE, 'shared.json')
 mkdirSync(DIR, { recursive: true })
 
 let pass = 0
@@ -74,13 +75,15 @@ async function main() {
     ok('last 记下解析错误', Boolean(st.last && st.last.error && /JSON|截断/.test(st.last.error)), JSON.stringify(st.last))
   }
 
-  console.log('\n② 记忆写盘失败 → run 失败、原料保留（放最后，会破坏 memory.json）')
+  console.log('\n② 记忆写盘失败 → run 失败、原料保留（放最后，会破坏记忆目录）')
   {
     const d = dayBefore(2)
     seedDay(d)
-    // 让 memory.json 写盘失败：把它变成一个目录，renameSync 必然报错
+    // 让记忆写盘失败：把整个 memory 目录换成一个同名文件，
+    // 之后任何分片落盘都必然报错（ENOTDIR）。记忆现在按 id 分文件，
+    // 只把某一个分片弄坏是不够的 —— 提炼出来的那条会落到那个人的文件里。
     try { rmSync(MEM_FILE, { force: true, recursive: true }) } catch {}
-    mkdirSync(MEM_FILE, { recursive: true })
+    writeFileSync(MEM_FILE, 'blocked', 'utf8')
     const good = JSON.stringify({ memories: [{ op: 'add', text: '小张不吃辣', about: '小张', importance: 0.7 }], skills: [] })
     const c = makeConsolidator(llmReturning(good))
     let threw = false
@@ -93,7 +96,7 @@ async function main() {
 
   console.log('\n③ 功能关闭时 tick 不 prune（没提炼过的老流水不许删）')
   {
-    // 上一步把 memory.json 弄成目录了，先恢复，否则 status/saveState 之外的读取可能受影响
+    // 上一步把 memory 目录换成了同名文件，先恢复，否则后面的读取可能受影响
     try { rmSync(MEM_FILE, { force: true, recursive: true }) } catch {}
     rmSync(join(DATA, 'memory-distill.json'), { force: true })
     const old = dayBefore(30)

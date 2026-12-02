@@ -14,7 +14,7 @@
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
-import { DATA_DIR, isOwner } from '../core/config.js'
+import { DATA_DIR, isOwner, adminOf } from '../core/config.js'
 
 const MAP_FILE = join(DATA_DIR, 'sessions.json')
 
@@ -116,20 +116,28 @@ export function createHub({ ctx, log, getConfig }) {
   // 这样改开关不再重建会话、不断上下文（preset 是会话级属性，一变就得换会话）。
   function presetFor(level, cfg) {
     if (level === 'owner') return 'wecom-owner'
+    if (level === 'admin') return 'wecom-admin'
     return 'wecom-social'
   }
 
   /**
    * 权限档位：
    *   owner  — 主人私聊（完整工具）
-   *   social — 群聊 / 普通管理员 / 白名单成员私聊（只有社交工具）
+   *   admin  — 普通管理员私聊（企微工具 + 受限的本机文件能力）
+   *   social — 群聊 / 白名单成员私聊（只有社交工具）
    *
    * 跟 checkAccess 必须用同一套判断：都走 config.js 的 isOwner。
    * 这里以前只判「在不在 admins 里」，普通管理员也会拿到完整工具档位。
+   *
+   * 普通管理员单独一档而不是并进 owner：老大定的边界是「只管其他管理员」——
+   * 主人私聊保持原样（本来就有完整的 tool-fs），别的管理员走受限的那一套
+   * （src/fs/local.js 的目录护栏）。并进 owner 就等于把整个磁盘给了所有管理员。
    */
   function levelFor(cfg, chat) {
-    if (chat.kind === 'dm' && isOwner(cfg, chat.userId)) return 'owner'
-    return 'social'
+    if (chat.kind !== 'dm') return 'social'
+    if (isOwner(cfg, chat.userId)) return 'owner'
+    const a = adminOf(cfg, chat.userId)
+    return a ? 'admin' : 'social'
   }
 
   // ---------- 建会话 ----------

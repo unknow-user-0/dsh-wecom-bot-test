@@ -1,7 +1,7 @@
 // 配置：默认值 + 归一化 + 读写。
 // 配置文件 ~/.dsh/plugins-data/wecom-bot/config.json（凭据另走 DSH 凭据库，不进这里）
 
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync } from 'node:fs'
 
@@ -28,7 +28,6 @@ export const DEFAULTS = {
   // 必须登记在这里：merge(DEFAULTS, patch) 只认 base 里有的键，
   // 不登记的话 saveConfig 每次都会把它丢掉。
   identityOf: '',
-  lastIdentitySwitch: null, // { at, from, to, reason } —— 给面板显示「换过机器人」用
 
   // ---- 准入 ----
   accessMode: 'whitelist', // 开源默认白名单
@@ -76,7 +75,20 @@ export const DEFAULTS = {
     browser: 'admin',
     memory: true,          // 记忆（自带实现），开关在面板「记忆」栏
     sendFileToUser: 'admin', // 机器人能往谁那儿发文件：admin | all | off
+    // 管理员能不能碰本机文件（读内容 / 看图 / 发出去 / 写改）：
+    //   off   = 谁都不行（和以前一样，只有主人私聊能用文件工具）
+    //   roots = 只能在 localFileRoots 列出的目录里（默认；目录表空着 = 谁也用不了）
+    //   all   = 整个磁盘（管理员要求时手动切，面板上要二次确认）
+    //
+    // 为什么默认给 'roots' 而不是 'off'：这个开关的意义是「让管理员也能用」，
+    // 默认 off 等于做完还要每个人自己去开一遍。而空目录表本身就已经是安全默认
+    // —— 没列目录就一个文件都碰不到（见 src/fs/local.js 的 rootsOf）。
+    localFiles: 'roots',
   },
+
+  // 允许管理员碰的目录（绝对路径）。面板「功能 → 本地文件」里增删。
+  // 空数组 = 谁也用不了 —— 这是「默认限制」真正的落点，不靠 localFiles 那一档。
+  localFileRoots: [],
 
   // ---- 额度（按 token 算）----
   quota: {
@@ -98,10 +110,12 @@ export const DEFAULTS = {
   memory: {
     autoDistill: true,          // 自动整理总开关
     // 两种节奏二选一：scheduled=每天固定时间点；flexible=聊完静默一会儿就整理
-    mode: 'scheduled',
-    distillTimes: ['17:00'],    // 定时模式的整理时间点（本地时间，可多个）；默认下午5点
-    flexIdleSec: 180,           // 灵活模式：最后一条消息后静默多久才整理（秒，默认3分钟）
-    flexMinGapSec: 900,         // 灵活模式：两次整理最小间隔（秒，默认15分钟，防连着刷）
+    // 默认灵活：大多数人是断断续续聊几句，定时那套要么在没人说话时白跑一次，
+    // 要么把下午五点之后说的话全留到第二天 —— 灵活模式「聊完就记」更接近人的记忆。
+    mode: 'flexible',
+    distillTimes: ['16:00'],    // 定时模式的整理时间点（本地时间，可多个）；默认下午4点
+    flexIdleSec: 60,            // 灵活模式：最后一条消息后静默多久才整理（秒，默认60秒）
+    flexMinGapSec: 300,         // 灵活模式：两次整理最小间隔（秒，默认300秒，防连着刷）
   },
 
   // ---- 人格 ----
@@ -181,10 +195,44 @@ export function saveConfig(next) {
   return cfg
 }
 
+/**
+ * 目录表清洗：绝对化、去重、丢掉不可能有用的值。
+ *
+ * 刻意**不做存在性校验** —— 盘没挂上、目录还没建、用户先在 A 机配好再拷到 B 机，
+ * 这些都不该让整份配置报废。真用的时候（每次工具执行）再 stat，那才是能给出
+ * 「这个目录现在不在」这种有用反馈的地方。
+ *
+ * 也刻意**不展开符号链接**：展开就等于把用户写的路径悄悄换成另一个路径，
+ * 面板上显示的和实际生效的对不上。护栏在 src/fs/local.js 里按 realpath 二次校验，
+ * 那里才是该管这件事的地方。
+ */
+export function normalizeRoots(list) {
+  if (!Array.isArray(list)) return []
+  const seen = new Set()
+  const out = []
+  for (const item of list) {
+    // 用户从资源管理器复制路径时会带引号（"C:\Users\..."），一并吃掉
+    const raw = String(item || '').trim().replace(/^["']|["']$/g, '')
+    if (!raw) continue
+    let full = ''
+    try { full = resolve(raw) } catch { continue }
+    // 盘符根（C:\）和 / 这类：长度太短的一律当误填。
+    // 真要全盘有 features.localFiles='all' 那条明路，不该靠目录表绕过去。
+    if (full.length <= 3) continue
+    const key = process.platform === 'win32' ? full.toLowerCase() : full
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(full)
+  }
+  return out
+}
+
 function normalize(c) {
   if (!ACCESS_MODES.includes(c.accessMode)) c.accessMode = 'whitelist'
   if (!['million', 'tenMillion', 'hundredMillion'].includes(c.quota.unit)) c.quota.unit = 'million'
   if (!['admin', 'all', 'off'].includes(c.features.sendFileToUser)) c.features.sendFileToUser = 'admin'
+  if (!['off', 'roots', 'all'].includes(c.features.localFiles)) c.features.localFiles = 'roots'
+  c.localFileRoots = normalizeRoots(c.localFileRoots)
   // 浏览器操作从布尔升成三档：老配置里的 true/false 就地迁移，别让用户重设一遍
   if (c.features.browser === true) c.features.browser = 'admin'
   else if (c.features.browser === false) c.features.browser = 'off'
@@ -210,15 +258,15 @@ function normalize(c) {
 
   // 记忆整理：时间点必须是 HH:MM，写错的时间点会让「到点就跑」永远不触发
   if (typeof c.memory.autoDistill !== 'boolean') c.memory.autoDistill = true
-  // 两种节奏：老的没有 mode 就按定时（保持原行为），取值非法也回退定时
-  if (!['scheduled', 'flexible'].includes(c.memory.mode)) c.memory.mode = 'scheduled'
+  // 两种节奏：老的没有 mode 就按灵活（新默认），取值非法也回退灵活
+  if (!['scheduled', 'flexible'].includes(c.memory.mode)) c.memory.mode = 'flexible'
   const times = Array.isArray(c.memory.distillTimes) ? c.memory.distillTimes : []
   const clean = times.map((t) => String(t || '').trim()).filter((t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t))
-  c.memory.distillTimes = clean.length ? [...new Set(clean)].slice(0, 4) : ['17:00']
+  c.memory.distillTimes = clean.length ? [...new Set(clean)].slice(0, 4) : ['16:00']
   // 灵活模式的两个时间：静默多久（30s~6h）与两次最小间隔（30s~24h）。
-  // 老配置没有这两个键 → 用默认值（3分钟 / 15分钟），用户不改就不用管。
-  c.memory.flexIdleSec = num(c.memory.flexIdleSec, 30, 6 * 3600, 180)
-  c.memory.flexMinGapSec = num(c.memory.flexMinGapSec, 30, 24 * 3600, 900)
+  // 老配置没有这两个键 → 用默认值（60秒 / 300秒），用户不改就不用管。
+  c.memory.flexIdleSec = num(c.memory.flexIdleSec, 30, 6 * 3600, 60)
+  c.memory.flexMinGapSec = num(c.memory.flexMinGapSec, 30, 24 * 3600, 300)
   // 提炼模型的坐标：provider/model 都空着 = 跟随默认。只填一个就等于没填（会退回跟随默认），
   // 免得半截配置让 resolveModel 拿到一个不存在的路由。
   const pm = c.model || {}

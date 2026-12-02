@@ -100,7 +100,7 @@ export async function diagnoseChatId({ cfg, mcpFor, log: logRaw } = {}) {
   // ---------- 2. msg 服务 ----------
   const hasMsg = Boolean(owner?.mcp?.msg)
   add(hasMsg ? 'ok' : 'err', hasMsg ? 'msg 服务配了' : 'msg 服务没配',
-    hasMsg ? '' : '发图、发文件、读群历史都要它。面板「用户 → 配置 MCP」里把 msg 填上。')
+    hasMsg ? '' : '发图、发文件、读群历史都要它。面板「用户 → 个人配置」里把 msg 填上。')
   if (!hasMsg) {
     return { ok: true, at, level: 'err', checks, lines, data }
   }
