@@ -12,8 +12,9 @@
 import { readFileSync } from 'node:fs'
 import { defineTool, str, bool } from './define.js'
 import {
-  localFsState, statLocal, readLocalText, listLocalDir,
+  localFsState, statLocal, readLocalText, listLocalDir, canUseLocal,
   isImagePath, sniffImageMime, KERNEL_IMAGE_MIMES,
+  localBlockedMessage, levelOf, cfgForLocalLevel,
 } from '../fs/local.js'
 import { sendLocalFile, MAX_FILE_BYTES } from '../wecom/outbound.js'
 import { toKernelImage } from '../wecom/media.js'
@@ -27,13 +28,8 @@ function fmtSize(bytes) {
   return `${(bytes / MB).toFixed(1)} MB`
 }
 
-/** 开关关着 / 目录表空着时统一的说法。 */
-function blockedMessage(cfg) {
-  const st = localFsState(cfg)
-  if (st.mode === 'off') return '主人关掉了「管理员碰本机文件」这个开关，现在谁都读不了。'
-  if (!st.roots.length) return '还没允许任何目录。让主人在面板「功能 → 本地文件」里加一个目录。'
-  return ''
-}
+// 「某个会话现在能不能碰本机文件」只有一处判定：src/fs/local.js 的 localBlockedMessage。
+// 这一层不再包一个 localAllowedFor 回来 —— 包了就是第二份判定，迟早和挂载层走岔。
 
 export function buildLocalTools(d) {
   const { getConfig, mcpFor, chatOfSession, log } = d
@@ -64,10 +60,13 @@ export function buildLocalTools(d) {
     },
     execute: async ({ path }, exec) => {
       const cfg = getConfig()
-      const blocked = blockedMessage(cfg)
+      const chat = chatOfSession?.(exec?.agent?.session?.id)
+      const level = levelOf(cfg, chat)
+      const blocked = localBlockedMessage(cfg, chat)
       if (blocked) return { ok: false, message: blocked }
+      const gcfg = cfgForLocalLevel(cfg, level)
 
-      const s = statLocal(cfg, path)
+      const s = statLocal(gcfg, path)
       if (!s.ok) return s
       if (s.isDir) return { ok: false, message: `这是个目录，不是文件。要看里面有什么用 wecom_list_local：${s.path}` }
 
@@ -112,7 +111,7 @@ export function buildLocalTools(d) {
         }
       }
 
-      const r = readLocalText(cfg, s.path)
+      const r = readLocalText(gcfg, s.path)
       if (!r.ok) return r
       return { ok: true, path: r.path, text: r.text, size: r.size, message: `读了 ${r.path}（${fmtSize(r.size)}）` }
     },
@@ -133,11 +132,14 @@ export function buildLocalTools(d) {
       if (!value || value.ok === false) return [{ type: 'text', text: '✗ ' + ((value && value.message) || '没列出来') }]
       return [{ type: 'text', text: value.text || '' }]
     },
-    execute: async ({ path }) => {
+    execute: async ({ path }, exec) => {
       const cfg = getConfig()
-      const blocked = blockedMessage(cfg)
+      const chat = chatOfSession?.(exec?.agent?.session?.id)
+      const level = levelOf(cfg, chat)
+      const blocked = localBlockedMessage(cfg, chat)
       if (blocked) return { ok: false, message: blocked }
-      const st = localFsState(cfg)
+      const gcfg = cfgForLocalLevel(cfg, level)
+      const st = localFsState(gcfg)
 
       const render = (r) => {
         const lines = [`${r.path}${r.truncated ? `（只列了前 ${r.entries.length} 个，共 ${r.total} 个）` : ''}`]
@@ -151,13 +153,13 @@ export function buildLocalTools(d) {
       if (!String(path || '').trim()) {
         const parts = []
         for (const root of st.roots) {
-          const r = listLocalDir(cfg, root)
+          const r = listLocalDir(gcfg, root)
           parts.push(r.ok ? render(r) : `${root}\n  （列不了：${r.message}）`)
         }
         return { ok: true, text: parts.join('\n\n'), message: '列了允许目录的根' }
       }
 
-      const r = listLocalDir(cfg, path)
+      const r = listLocalDir(gcfg, path)
       if (!r.ok) return r
       return { ok: true, path: r.path, text: render(r), message: `列了 ${r.path}` }
     },
@@ -181,22 +183,24 @@ export function buildLocalTools(d) {
     slow: '我发一下，稍等。',
     execute: async ({ path, to_group }, exec) => {
       const cfg = getConfig()
-      const blocked = blockedMessage(cfg)
-      if (blocked) return { ok: false, message: blocked }
-
       const chat = chatOfSession?.(exec?.agent?.session?.id)
       if (!chat) return { ok: false, message: '这个会话不是企微来的，发不出去。' }
 
-      const s = statLocal(cfg, path)
+      const level = levelOf(cfg, chat)
+      const blocked = localBlockedMessage(cfg, chat)
+      if (blocked) return { ok: false, message: blocked }
+      const gcfg = cfgForLocalLevel(cfg, level)
+
+      const s = statLocal(gcfg, path)
       if (!s.ok) return s
       if (s.isDir) return { ok: false, message: `这是个目录，发不了。要发里面的某个文件：${s.path}` }
+      if (s.size > MAX_FILE_BYTES) {
+        return { ok: false, message: `这个文件有点大（${fmtSize(s.size)}），企微上限 ${fmtSize(MAX_FILE_BYTES)}，发不出去。` }
+      }
 
-      // 发文件这条能力原本有自己的开关（features.sendFileToUser），
-      // 保持它照旧生效：管理员能读文件不代表能往外发。
-      const allowed = cfg.features.sendFileToUser === 'all'
-        || (cfg.features.sendFileToUser === 'admin' && chat.isAdmin)
-      if (!allowed) return { ok: false, message: '当前设置只允许管理员发文件，让管理员在面板里放开。' }
-
+      // 「能不能发」这一层已经由 features.localFileAccess 决定了（blockedMessage 里判的），
+      // 这里不再另查一个开关 —— 以前 sendFileToUser 和 localFiles 是两张卡两道闸，
+      // 结果同一个动作要过两次关，面板上还写着两套说法。
       const toGroup = Boolean(to_group) && chat.kind === 'group'
       const target = toGroup ? chat.chatId : (chat.kind === 'dm' ? chat.userId : chat.chatId)
       try {

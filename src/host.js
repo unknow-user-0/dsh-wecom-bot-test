@@ -45,7 +45,7 @@ import * as archive from './memory/archive.js'
 import { buildTools } from './tools/wecom.js'
 import { buildBrowserTools } from './tools/browser.js'
 import { buildLocalTools } from './tools/local.js'
-import { localFsState, rootsOf, describeRoot } from './fs/local.js'
+import { localFsState, rootsOf, describeRoot, canUseLocal } from './fs/local.js'
 import { buildVideoTools } from './tools/video.js'
 import { createBrowserManager } from './browser/manager.js'
 import { createVideoLogin } from './video/login.js'
@@ -1150,11 +1150,18 @@ export function apply(ctx) {
     const browserMode = cfg.features.browser
     const canBrowser = browserMode !== 'off'
       && (level === 'owner' || (browserMode === 'all' && chat?.kind === 'dm'))
-    // 文件/微盘/画图 只给管理员私聊：这几样能碰本机磁盘。
-    // 收文件另说（私聊收、群不收，在 onInbound 里按会话类型挡）。
+    // 文件/微盘/画图 能不能给，由「本机文件」那一个开关决定（features.localFileAccess）。
+    // 以前是两套东西：挂载层按档位滤 fileish，工具里再查 sendFileToUser，两边各说一套，
+    // 于是出现过「面板上开着，管理员却永远发不了」和「换个工具就能绕过去」两种错。
+    // 现在挂载和工具执行查的是同一个 canUseLocal。
     const fileish = (t) => /file|disk|draw/.test(t.name)
+    const canLocal = canUseLocal(cfg, level, chat?.kind || 'dm')
     if (level === 'owner') {
       const list = [...wecomTools]
+      // 主人的本机文件工具也走 localTools（不是「主人有 tool-fs 就够」）：
+      // 发文件给企微会话只有 wecom_send_local 能做，tool-fs 里没有这条能力。
+      // 主人这一档的目录限制由 fs/local.js 的 cfgForLocalLevel 放开成全盘。
+      if (canLocal) list.push(...localTools)
       if (canBrowser) list.push(...browserTools)
       list.push(...video.ok)
       list.push(...douyinTools)
@@ -1162,15 +1169,12 @@ export function apply(ctx) {
     }
     // admin（普通管理员私聊）：企微工具 + 受限的本机文件能力。
     //
-    // 为什么 fileish 那批（wecom_send_file / wecom_disk / 画图）也跟着给：
-    // 老大这轮要的就是「管理员也能让机器人打本地文件和图片」，而这三个工具
-    // 执行时本来就有各自的开关（sendFileToUser、MCP 配没配）把关。
-    // 以前它们在挂载层就被滤掉了，导致「面板上明明开了 sendFileToUser=admin，
-    // 管理员却永远发不了文件」—— 开关形同虚设。
-    // 真正的边界（能碰哪个目录）在 src/fs/local.js 里，不在挂载层。
+    // 边界（能碰哪个目录）在 src/fs/local.js 里，不在挂载层 —— 挂载层只决定
+    // 「这一档有没有资格」，目录是执行时才算的（目录表随时可能在面板上改）。
+    // 以前它们在挂载层就被滤掉了，导致「面板上明明开了，管理员却永远发不了文件」。
     if (level === 'admin') {
       const list = wecomTools.filter((t) => t.name !== 'wecom_mcp')
-      list.push(...localTools)
+      if (canLocal) list.push(...localTools)
       if (canBrowser) list.push(...browserTools)
       list.push(...video.ok)
       list.push(...douyinTools)
@@ -1179,7 +1183,11 @@ export function apply(ctx) {
     // social（群聊 / 非管理员私聊）：只能发消息、读本会话历史、记点东西、看视频。
     // 没有文件、没有微盘、没有画图，也没有 adminOnly 工具（以主人身份调企微原生
     // 能力 / 查任意会话历史）——那些一旦给群成员就是越权。
+    //
+    // 例外：localFileAccess = 'all' 时，私聊的普通人也能用本机文件（但不是群里 ——
+    // 群聊谁都能发声，不该因为一个人开了「所有人」就把主人的磁盘摊给整个群）。
     const list = wecomTools.filter((t) => !fileish(t) && !t.adminOnly)
+    if (canLocal) list.push(...localTools)
     if (canBrowser) list.push(...browserTools)
     list.push(...video.ok)
     // douyin_watch 是「读抖音视频元数据」的有界只读能力：只能按校验过的视频号

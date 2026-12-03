@@ -17,7 +17,7 @@
 import { platform } from 'node:process'
 import { resolve, sep, extname, basename } from 'node:path'
 import { statSync, realpathSync, readFileSync, readdirSync } from 'node:fs'
-import { normalizeRoots } from '../core/config.js'
+import { normalizeRoots, isOwner } from '../core/config.js'
 
 const WIN = platform === 'win32'
 
@@ -61,29 +61,118 @@ const IMAGE_MIME = {
   '.avif': 'image/avif',
 }
 
-function modeOf(cfg) {
-  const v = cfg?.features?.localFiles
-  return v === 'off' || v === 'all' ? v : 'roots'
+/** 谁能用：owner | ownerAdmin | all（群聊永远不给，见 canUseLocal） */
+function accessOf(cfg) {
+  const v = cfg?.features?.localFileAccess
+  return v === 'owner' || v === 'all' ? v : 'ownerAdmin'
 }
 
-/** 这一档实际允许的根目录列表。off 档返回空（= 一个都进不去）。 */
+/** 能碰哪儿：roots | all */
+function scopeOf(cfg) {
+  return cfg?.features?.localFileScope === 'all' ? 'all' : 'roots'
+}
+
+/**
+ * 这个人（这一档）现在能不能用本机文件能力。
+ *
+ * 为什么放在这一层而不是只靠挂载：工具挂上了就代表「能用」，可 owner 档的 preset
+ * 自带完整 tool-fs（不受这里的目录护栏约束，那是主人的全盘能力）。所以
+ * localTools 的挂载判断和这里的判定必须是同一个函数，不然两边会走岔 ——
+ * 以前就有过「面板上关了，管理员还能发文件」这种分叉。
+ *
+ * @param {object} cfg
+ * @param {'owner'|'admin'|'social'} level 会话档位（见 src/chat/hub.js 的 levelFor）
+ * @param {'dm'|'group'} kind 会话类型
+ */
+export function canUseLocal(cfg, level, kind = 'dm') {
+  // 群聊永远不给：一个群成员不该能读主人电脑上的文件。这不是配置项 ——
+  // 「所有人」说的是所有私聊对象，不是「所有场合」。这条放在最前面：
+  // 主人这一档也一样，群不是主人的场合。
+  if (kind !== 'dm') return false
+  if (level === 'owner') return true // 主人永远能用：preset 里本来就有完整 tool-fs
+  if (level === 'admin') {
+    const access = accessOf(cfg)
+    return access === 'ownerAdmin' || access === 'all'
+  }
+  return accessOf(cfg) === 'all'
+}
+
+/** 这一档实际允许的根目录列表。roots 档取目录表，all 档换成盘符根。 */
 export function rootsOf(cfg) {
-  const mode = modeOf(cfg)
-  if (mode === 'off') return []
-  if (mode === 'all') return [ROOT_ALL]
+  if (scopeOf(cfg) === 'all') return [ROOT_ALL]
   return normalizeRoots(cfg?.localFileRoots)
 }
 
 /**
  * 面板/工具用来判断「现在到底能不能碰本机文件」。
  *
+ * 注意 allowed 只说明「目录这一层通不通」，不说明「这个人能不能用」——
+ * 后者看 localFileAccess（见 canUseLocal）。两个维度分开，面板才能分别画。
+ *
  * canWrite 现在恒为 false：这一轮只做读/看/发，写和改还没做。
  * 留着这个字段是为了让面板现在就能按它画，不用等第二阶段再改接口。
  */
 export function localFsState(cfg) {
-  const mode = modeOf(cfg)
+  const access = accessOf(cfg)
+  const scope = scopeOf(cfg)
   const roots = rootsOf(cfg)
-  return { mode, roots, allowed: mode !== 'off' && roots.length > 0, canWrite: false }
+  return {
+    access,
+    scope,
+    roots,
+    // 目录这一层通不通：全盘永远通；指定目录要有目录表
+    allowed: scope === 'all' || roots.length > 0,
+    canWrite: false,
+  }
+}
+
+/**
+ * 会话档位：和 host.toolsFor / chat/hub.js 的 levelFor 是同一套划分。
+ *
+ * @param {object} cfg
+ * @param {object} chat
+ * @returns {'owner'|'admin'|'social'}
+ */
+export function levelOf(cfg, chat) {
+  if (!chat) return 'social'
+  if (isOwner(cfg, chat.userId)) return 'owner'
+  return chat.isAdmin ? 'admin' : 'social'
+}
+
+/**
+ * 这个会话现在能不能用本机文件。返回空串 = 能用，否则是给人看的原因。
+ *
+ * 两层判定放在一起：
+ *   canUseLocal —— 「这个人这一档有没有资格」（features.localFileAccess）
+ *   localFsState —— 「资格有了，目录这一层通不通」（features.localFileScope + 目录表）
+ * 以前只判后者，于是「访问权限」和「目录范围」被搅成一个开关，面板上也就裂成了两张卡。
+ */
+export function localBlockedMessage(cfg, chat) {
+  const level = levelOf(cfg, chat)
+  if (!canUseLocal(cfg, level, chat?.kind || 'dm')) {
+    const who = cfg.features?.localFileAccess === 'owner' ? '只有主人的私聊' : '主人和管理员'
+    return `主人把本机文件能力限成「${who}能用」了，你这个会话用不了。`
+  }
+  // 主人不受目录限制：owner preset 本来就有完整的 tool-fs，
+  // 再拿目录表去卡他只会出现「主人明明有文件工具却发不出去」这种怪事。
+  if (level === 'owner') return ''
+  if (!localFsState(cfg).roots.length) {
+    return '还没允许任何目录。让主人在面板「功能 → 本地文件」里加一个目录。'
+  }
+  return ''
+}
+
+/**
+ * 给护栏层用的配置：主人当成「全盘」。
+ *
+ * 为什么不写 `if (owner) return readAnything()`：那条分支等于把护栏复制一遍，
+ * 以后加规则要改两处，迟早走岔。这一层的设计本来就是「all 档 = 根目录换成盘符根」，
+ * 把主人的 cfg 换成 all 档，护栏还是同一份代码、同一条路径，只是范围不同 ——
+ * 这样主人能碰全盘，但它依然是过了护栏的结果。
+ */
+export function cfgForLocalLevel(cfg, level) {
+  if (level !== 'owner') return cfg
+  return { ...cfg, features: { ...cfg.features, localFileScope: 'all' } }
 }
 
 /** 去掉结尾的分隔符（根目录保留那一个，'C:\' 去掉就成 'C:' 了，语义全变）。 */
@@ -114,14 +203,11 @@ function inside(root, full) {
 /**
  * 把一个用户/模型给的路径解析成绝对路径，并确认它落在允许的目录里。
  *
- * @returns {{ok:true, path:string, mode:string, roots:string[]} | {ok:false, message:string}}
+ * @returns {{ok:true, path:string, scope:string, roots:string[]} | {ok:false, message:string}}
  */
 export function resolveInRoots(cfg, input) {
-  const mode = modeOf(cfg)
+  const scope = scopeOf(cfg)
   const roots = rootsOf(cfg)
-  if (mode === 'off') {
-    return { ok: false, message: '主人关掉了「管理员碰本机文件」这个开关。' }
-  }
   if (!roots.length) {
     return { ok: false, message: '还没允许任何目录。让主人在面板「功能 → 本地文件」里加一个目录。' }
   }
@@ -150,7 +236,7 @@ export function resolveInRoots(cfg, input) {
       message: `这个路径是个链接，跟进去会到允许范围之外：${real}`,
     }
   }
-  return { ok: true, path: full, mode, roots }
+  return { ok: true, path: full, scope, roots }
 }
 
 /** 按扩展名判断像不像文本。判不出来就当不是（宁可让人用别的工具，也不要读出一堆乱码）。 */

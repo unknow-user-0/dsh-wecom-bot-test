@@ -19,7 +19,7 @@ const base = {
     placeholderOn: false, placeholder: 'emmm', placeholderImage: '', placeholderImageOn: true,
   },
   persona: { current: 'default' },
-  features: { browser: 'admin', memory: true, sendFileToUser: 'admin' },
+  features: { browser: 'admin', memory: true, localFileAccess: 'ownerAdmin', localFileScope: 'roots' },
   history: { enabled: true },
 }
 const clone = () => JSON.parse(JSON.stringify(base))

@@ -74,20 +74,28 @@ export const DEFAULTS = {
     // 浏览器操作：admin = 只有管理员私聊能用；all = 管理员 + 所有私聊；off = 谁都不能用
     browser: 'admin',
     memory: true,          // 记忆（自带实现），开关在面板「记忆」栏
-    sendFileToUser: 'admin', // 机器人能往谁那儿发文件：admin | all | off
-    // 管理员能不能碰本机文件（读内容 / 看图 / 发出去 / 写改）：
-    //   off   = 谁都不行（和以前一样，只有主人私聊能用文件工具）
-    //   roots = 只能在 localFileRoots 列出的目录里（默认；目录表空着 = 谁也用不了）
-    //   all   = 整个磁盘（管理员要求时手动切，面板上要二次确认）
+    // 谁能用本机文件能力（读内容 / 看图 / 发出去 / 写改）：
+    //   owner      = 只有主人的私聊
+    //   ownerAdmin = 主人 + 普通管理员私聊（默认）
+    //   all        = 所有私聊（群聊永远不给，这不是配置项）
     //
-    // 为什么默认给 'roots' 而不是 'off'：这个开关的意义是「让管理员也能用」，
-    // 默认 off 等于做完还要每个人自己去开一遍。而空目录表本身就已经是安全默认
-    // —— 没列目录就一个文件都碰不到（见 src/fs/local.js 的 rootsOf）。
-    localFiles: 'roots',
+    // 以前这里是两个键（sendFileToUser 管「能发给谁」、localFiles 管「管理员能不能碰」），
+    // 结果面板上并排两张卡，用户看不懂为什么要选两次 —— 又都是「谁能用本机文件」。
+    // 合成一个之后语义是唯一的：能不能碰，碰哪儿由 localFileScope 管。
+    localFileAccess: 'ownerAdmin',
+
+    // 能碰哪儿：
+    //   roots = 只能在 localFileRoots 列出的目录里（默认；目录表空着 = 谁也用不了）
+    //   all   = 整个磁盘（面板上要二次确认）
+    //
+    // 为什么默认 roots 而不是全盘：空目录表本身就已经是安全默认 ——
+    // 没列目录就一个文件都碰不到（见 src/fs/local.js 的 rootsOf）。
+    // 而默认就全盘等于「装完即开」，那不是默认值该干的事。
+    localFileScope: 'roots',
   },
 
-  // 允许管理员碰的目录（绝对路径）。面板「功能 → 本地文件」里增删。
-  // 空数组 = 谁也用不了 —— 这是「默认限制」真正的落点，不靠 localFiles 那一档。
+  // 允许碰的目录（绝对路径）。面板「功能 → 本地文件」里增删。
+  // 空数组 = 除主人外谁也用不了 —— 这是「默认限制」真正的落点，不靠 localFileScope 那一档。
   localFileRoots: [],
 
   // ---- 额度（按 token 算）----
@@ -173,6 +181,45 @@ export function merge(base, patch, path = '') {
   return out
 }
 
+/**
+ * 老配置就地迁移：sendFileToUser(admin|all|off) + localFiles(off|roots|all)
+ * 两个键 → localFileAccess + localFileScope 两个新键。
+ *
+ * 为什么必须在 merge 之前做：merge 只认 DEFAULTS 里有的键，旧键（sendFileToUser /
+ * localFiles）在 base 里已经不存在了，merge 会把它们静默丢掉 —— 用户升级完发现
+ * 「我明明开过全盘，怎么又变回指定目录了」，而且没有任何提示。
+ *
+ * 迁移规则（两个旧键合起来看，取更宽的那个 —— 升级不该悄悄收窄权限）：
+ *   localFileAccess: 旧 localFiles=off → owner；sendFileToUser=all 或 localFiles=all → all；
+ *                     否则 ownerAdmin（旧默认 sendFileToUser=admin + localFiles=roots）
+ *   localFileScope:  旧 localFiles=all → all；否则 roots
+ *
+ * 只在「新键还没有、旧键还在」时写，迁移完的配置存回去就没有旧键了，不会重复执行。
+ */
+function migrateLegacyFeatures(c) {
+  if (!c || typeof c !== 'object') return c
+  const f = c.features
+  if (!f || typeof f !== 'object') return c
+  if (f.localFileAccess !== undefined && f.localFileScope !== undefined) return c
+  const oldAccess = f.sendFileToUser
+  const oldFiles = f.localFiles
+  if (oldAccess === undefined && oldFiles === undefined) return c
+
+  if (f.localFileAccess === undefined) {
+    let access = 'ownerAdmin'
+    if (oldFiles === 'off') access = 'owner'
+    else if (oldFiles === 'all' || oldAccess === 'all') access = 'all'
+    else if (oldAccess === 'off') access = 'owner'
+    f.localFileAccess = access
+  }
+  if (f.localFileScope === undefined) {
+    f.localFileScope = oldFiles === 'all' ? 'all' : 'roots'
+  }
+  delete f.sendFileToUser
+  delete f.localFiles
+  return c
+}
+
 function ensureDir(dir) {
   try { if (!existsSync(dir)) mkdirSync(dir, { recursive: true }) } catch {}
 }
@@ -183,12 +230,12 @@ export function loadConfig() {
   try {
     if (existsSync(CONFIG_FILE)) raw = JSON.parse(readFileSync(CONFIG_FILE, 'utf8'))
   } catch { raw = {} }
-  return normalize(merge(DEFAULTS, raw))
+  return normalize(merge(DEFAULTS, migrateLegacyFeatures(raw)))
 }
 
 export function saveConfig(next) {
   ensureDir(DATA_DIR)
-  const cfg = normalize(merge(DEFAULTS, next))
+  const cfg = normalize(merge(DEFAULTS, migrateLegacyFeatures(deepClone(next))))
   const tmp = CONFIG_FILE + '.tmp'
   writeFileSync(tmp, JSON.stringify(cfg, null, 2), 'utf8')
   renameSync(tmp, CONFIG_FILE)
@@ -217,7 +264,7 @@ export function normalizeRoots(list) {
     let full = ''
     try { full = resolve(raw) } catch { continue }
     // 盘符根（C:\）和 / 这类：长度太短的一律当误填。
-    // 真要全盘有 features.localFiles='all' 那条明路，不该靠目录表绕过去。
+    // 真要全盘有 features.localFileScope='all' 那条明路，不该靠目录表绕过去。
     if (full.length <= 3) continue
     const key = process.platform === 'win32' ? full.toLowerCase() : full
     if (seen.has(key)) continue
@@ -230,8 +277,8 @@ export function normalizeRoots(list) {
 function normalize(c) {
   if (!ACCESS_MODES.includes(c.accessMode)) c.accessMode = 'whitelist'
   if (!['million', 'tenMillion', 'hundredMillion'].includes(c.quota.unit)) c.quota.unit = 'million'
-  if (!['admin', 'all', 'off'].includes(c.features.sendFileToUser)) c.features.sendFileToUser = 'admin'
-  if (!['off', 'roots', 'all'].includes(c.features.localFiles)) c.features.localFiles = 'roots'
+  if (!['owner', 'ownerAdmin', 'all'].includes(c.features.localFileAccess)) c.features.localFileAccess = 'ownerAdmin'
+  if (!['roots', 'all'].includes(c.features.localFileScope)) c.features.localFileScope = 'roots'
   c.localFileRoots = normalizeRoots(c.localFileRoots)
   // 浏览器操作从布尔升成三档：老配置里的 true/false 就地迁移，别让用户重设一遍
   if (c.features.browser === true) c.features.browser = 'admin'
@@ -412,7 +459,8 @@ export function publicConfig(c) {
 
 /** 管理员池里找人 */
 export function adminOf(cfg, userid) {
-  return cfg.admins.find((a) => a.userid === String(userid)) || null
+  const list = Array.isArray(cfg?.admins) ? cfg.admins : []
+  return list.find((a) => a.userid === String(userid)) || null
 }
 
 export function isOwner(cfg, userid) {

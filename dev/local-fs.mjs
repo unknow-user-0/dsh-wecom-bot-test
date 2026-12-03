@@ -20,7 +20,7 @@ const fsLocal = await import('../src/fs/local.js')
 const {
   rootsOf, localFsState, resolveInRoots, statLocal,
   readLocalText, listLocalDir, isTextPath, isImagePath, sniffImageMime,
-  describeRoot, KERNEL_IMAGE_MIMES, MAX_LIST,
+  describeRoot, KERNEL_IMAGE_MIMES, MAX_LIST, canUseLocal, levelOf, localBlockedMessage,
 } = fsLocal
 const { normalizeRoots, normalize, DEFAULTS } = await import('../src/core/config.js')
 const { buildLocalTools } = await import('../src/tools/local.js')
@@ -48,7 +48,10 @@ writeFileSync(join(sub, 'deep.md'), '# 深', 'utf8')
 writeFileSync(join(allowed, 'pic.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
 writeFileSync(join(outside, 'secret.txt'), 'API_KEY=sk-xxx', 'utf8')
 
-const cfgWith = (mode, roots) => ({ features: { localFiles: mode }, localFileRoots: roots })
+const cfgWith = (scope, roots, access = 'ownerAdmin') => ({
+  features: { localFileAccess: access, localFileScope: scope },
+  localFileRoots: roots,
+})
 const cfg = cfgWith('roots', [allowed])
 
 console.log('① normalizeRoots 清洗（路径表是用户手打的，什么都可能填）')
@@ -63,14 +66,28 @@ if (WIN) {
 }
 ok('重复目录只留一个', normalizeRoots([allowed, allowed, allowed.toUpperCase()]).length === 1)
 
-console.log('\n② 三档语义')
-ok('off 时 allowed=false', localFsState(cfgWith('off', [allowed])).allowed === false)
-ok('off 时 roots 为空', rootsOf(cfgWith('off', [allowed])).length === 0)
-ok('roots + 空表 = 不许（不是「全放」）', localFsState(cfgWith('roots', [])).allowed === false)
-ok('roots + 有目录 = 许', localFsState(cfg).allowed === true)
+console.log('\n② 两个维度：谁能用 × 能碰哪儿')
+ok('access=owner 时管理员不能用', canUseLocal(cfgWith('roots', [allowed], 'owner'), 'admin', 'dm') === false)
+ok('access=ownerAdmin 时管理员能用', canUseLocal(cfg, 'admin', 'dm') === true)
+ok('access=all 时陌生人私聊能用', canUseLocal(cfgWith('roots', [allowed], 'all'), 'social', 'dm') === true)
+ok('access=ownerAdmin 时陌生人私聊不能用', canUseLocal(cfg, 'social', 'dm') === false)
+ok('主人永远能用（哪怕 access=owner）', canUseLocal(cfgWith('roots', [], 'owner'), 'owner', 'dm') === true)
+// 群聊是红线：不管你开哪档，群里都不给。
+ok('group 下 owner 也拿不到（群不是主人的场合）', canUseLocal(cfgWith('roots', [allowed], 'all'), 'owner', 'group') === false)
+ok('group 下 social 拿不到（哪怕 all）', canUseLocal(cfgWith('roots', [allowed], 'all'), 'social', 'group') === false)
+ok('group 下 admin 拿不到（哪怕 all）', canUseLocal(cfgWith('roots', [allowed], 'all'), 'admin', 'group') === false)
+
+ok('roots + 空表 = 目录这层不通', localFsState(cfgWith('roots', [])).allowed === false)
+ok('roots + 有目录 = 通', localFsState(cfg).allowed === true)
 ok('all 时 roots 是盘符根', localFsState(cfgWith('all', [])).roots.length === 1)
+ok('all 时即使目录表空也算通', localFsState(cfgWith('all', [])).allowed === true)
 ok('canWrite 现在是 false（写能力还没做）', localFsState(cfg).canWrite === false)
-ok('非法档位回落 roots', localFsState(cfgWith('乱写', [])).mode === 'roots')
+ok('非法 scope 回落 roots', localFsState(cfgWith('乱写', [])).scope === 'roots')
+ok('非法 access 回落 ownerAdmin', localFsState({ features: { localFileAccess: '乱写' } }).access === 'ownerAdmin')
+ok('localFsState 同时给出两个维度', (() => {
+  const s = localFsState(cfgWith('all', [], 'all'))
+  return s.access === 'all' && s.scope === 'all'
+})())
 
 console.log('\n③ 护栏：允许的目录里放行')
 for (const [name, p] of [
@@ -193,7 +210,8 @@ console.log('\n⑦ statLocal / readLocalText / listLocalDir')
 {
   // 工具层的「不填路径」：把每个允许目录都列一遍。
   const t = buildLocalTools({
-    getConfig: () => cfg, mcpFor: () => null, chatOfSession: () => null,
+    getConfig: () => cfg, mcpFor: () => null,
+    chatOfSession: () => ({ kind: 'dm', userId: 'helper', isAdmin: true }),
     log: { info() {}, warn() {}, debug() {}, error() {} },
   }).find((x) => x.name === 'wecom_list_local')
   const r = await t.execute({}, { agent: { session: { id: 's1' } } })
@@ -221,10 +239,13 @@ console.log('\n⑧ describeRoot（面板靠它显示「这个目录还在不在�
 }
 
 console.log('\n⑨ 三个工具：形状与 adminOnly')
+// 会话按「普通管理员私聊」造：访问档默认 ownerAdmin 时这一档才是「能用」的，
+// 给 null 会被判成陌生人（social），下面的成功路径就全成了拒绝。
+const adminChat = () => ({ kind: 'dm', userId: 'helper', isAdmin: true })
 const tools = buildLocalTools({
   getConfig: () => cfg,
   mcpFor: () => null,
-  chatOfSession: () => null,
+  chatOfSession: adminChat,
   log: { info() {}, warn() {}, debug() {}, error() {} },
 })
 const byName = Object.fromEntries(tools.map((t) => [t.name, t]))
@@ -255,16 +276,17 @@ console.log('\n⑩ 工具执行：护栏在工具这一层也生效（不只是�
   ok('列目录结果里有允许的根', JSON.stringify(r).includes('allowed'))
 }
 {
-  // off 档：工具在，但一律拒绝，并说清为什么。
+  // access=owner：工具挂得上，但管理员来用一律拒绝，并说清为什么。
   const offTools = buildLocalTools({
-    getConfig: () => cfgWith('off', [allowed]),
-    mcpFor: () => null, chatOfSession: () => null,
+    getConfig: () => cfgWith('roots', [allowed], 'owner'),
+    mcpFor: () => null, chatOfSession: () => ({ kind: 'dm', userId: 'helper', isAdmin: true }),
     log: { info() {}, warn() {}, debug() {}, error() {} },
   })
   const t = offTools.find((x) => x.name === 'wecom_read_local')
+  ok('工具还在（挂载层管，不在这里删）', Boolean(t))
   const r = await t.execute({ path: join(allowed, 'note.txt') }, { agent: { session: { id: 's1' } } })
-  ok('off 档一律拒绝', r.ok === false)
-  ok('off 档说明是「主人关掉了」', /关掉|没允许/.test(r.message || ''), r.message)
+  ok('access=owner 时管理员被拒', r.ok === false)
+  ok('拒绝时说清是权限收窄了', /限成|用不了/.test(r.message || ''), r.message)
 }
 
 console.log('\n⑪ 档位与 preset（挂载层的分工）')
@@ -294,16 +316,48 @@ console.log('\n⑫ 配置默认值（老用户升上来必须是安全的）')
 {
   const { loadConfig, saveConfig } = await import('../src/core/config.js')
   const c = loadConfig()
-  ok('默认 localFiles = roots', c.features.localFiles === 'roots')
+  ok('默认 localFileScope = roots', c.features.localFileScope === 'roots')
+  ok('默认 localFileAccess = ownerAdmin', c.features.localFileAccess === 'ownerAdmin')
   ok('默认目录表为空', Array.isArray(c.localFileRoots) && c.localFileRoots.length === 0)
-  ok('默认状态下管理员读不了任何文件', localFsState(c).allowed === false)
-  ok('DEFAULTS 里有这两个键', 'localFiles' in DEFAULTS.features && 'localFileRoots' in DEFAULTS)
+  ok('默认状态下目录这层不通', localFsState(c).allowed === false)
+  ok('DEFAULTS 里有这三个键', 'localFileAccess' in DEFAULTS.features
+    && 'localFileScope' in DEFAULTS.features && 'localFileRoots' in DEFAULTS)
+  ok('旧键已经不在 DEFAULTS 里', !('sendFileToUser' in DEFAULTS.features) && !('localFiles' in DEFAULTS.features))
   // 存一份乱写的进去，读回来必须被纠正
-  const bad = saveConfig({ ...c, features: { ...c.features, localFiles: '瞎写' }, localFileRoots: [WIN ? 'C:\\' : '/', '', '  '] })
-  ok('非法档位被纠正', bad.features.localFiles === 'roots', bad.features.localFiles)
+  const bad = saveConfig({ ...c, features: { ...c.features, localFileScope: '瞎写', localFileAccess: '瞎写' }, localFileRoots: [WIN ? 'C:\\' : '/', '', '  '] })
+  ok('非法 scope 被纠正', bad.features.localFileScope === 'roots', bad.features.localFileScope)
+  ok('非法 access 被纠正', bad.features.localFileAccess === 'ownerAdmin', bad.features.localFileAccess)
   ok('盘符根/空串被清掉', bad.localFileRoots.length === 0, JSON.stringify(bad.localFileRoots))
   const back = loadConfig()
-  ok('落盘后再读还是干净的', back.localFileRoots.length === 0 && back.features.localFiles === 'roots')
+  ok('落盘后再读还是干净的', back.localFileRoots.length === 0
+    && back.features.localFileScope === 'roots' && back.features.localFileAccess === 'ownerAdmin')
+}
+
+console.log('\n⑬ 老配置迁移（升级上来的用户不能突然多出全盘权限）')
+{
+  // 迁移是 loadConfig 里做的（merge 之前），所以只能走真实路径验：
+  // 直接写一份「升级前那种 config.json」，再 loadConfig 看会变成什么。
+  const { loadConfig, CONFIG_FILE } = await import('../src/core/config.js')
+  const { writeFileSync: wf, rmSync } = await import('node:fs')
+  const target = CONFIG_FILE
+  const cases = [
+    { old: { sendFileToUser: 'off', localFiles: 'roots' }, access: 'owner', scope: 'roots' },
+    { old: { sendFileToUser: 'admin', localFiles: 'roots' }, access: 'ownerAdmin', scope: 'roots' },
+    { old: { sendFileToUser: 'all', localFiles: 'roots' }, access: 'all', scope: 'roots' },
+    { old: { sendFileToUser: 'admin', localFiles: 'off' }, access: 'owner', scope: 'roots' },
+    { old: { sendFileToUser: 'admin', localFiles: 'all' }, access: 'all', scope: 'all' },
+    { old: { sendFileToUser: 'all', localFiles: 'all' }, access: 'all', scope: 'all' },
+  ]
+  for (const c of cases) {
+    wf(target, JSON.stringify({ botId: 'x', features: c.old }), 'utf8')
+    const got = loadConfig()
+    ok(`旧 ${c.old.sendFileToUser}+${c.old.localFiles} → ${c.access}+${c.scope}`,
+      got.features.localFileAccess === c.access && got.features.localFileScope === c.scope,
+      `${got.features.localFileAccess}+${got.features.localFileScope}`)
+    ok(`  旧键已被清掉（${c.old.sendFileToUser}+${c.old.localFiles}）`,
+      !('sendFileToUser' in got.features) && !('localFiles' in got.features))
+  }
+  rmSync(target, { force: true })
 }
 
 console.log(`\n${fail === 0 ? '✅' : '❌'} 本机文件能力：${pass} 通过 ${fail} 失败`)

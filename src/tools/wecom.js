@@ -10,10 +10,11 @@
 //        mcp send = 走 MCP，署名是授权真人，只给管理员且要「用我的身份」闸门
 
 import { defineTool, str, int, bool } from './define.js'
-import { sendLocalFile, uploadToDisk, searchDisk, MAX_FILE_BYTES } from '../wecom/outbound.js'
+import { uploadToDisk, searchDisk } from '../wecom/outbound.js'
 import { withChatId } from '../wecom/chatid.js'
 import { listSkills } from '../memory/skills.js'
 import { isOwner } from '../core/config.js'
+import { localBlockedMessage, levelOf as localLevelOf, cfgForLocalLevel, resolveInRoots } from '../fs/local.js'
 
 /**
  * @param {object} d deps
@@ -340,41 +341,6 @@ export function buildTools(d) {
     },
   }))
 
-  // ── 发文件 ──────────────────────────────────────────────
-  tools.push(defineTool({
-    name: 'wecom_send_file',
-    description: [
-      '把一个本地文件发到当前企微会话。',
-      `单文件上限 ${MAX_FILE_BYTES / 1048576} MB。更大的先传微盘再发链接（微盘单文件上限 20 GB）。`,
-      '走的是 MCP 上传 + 机器人消息，所以需要管理员配好 disk 与 msg 两个 MCP 服务。',
-      '发文件默认只允许管理员，普通成员要用得管理员在面板里放开。',
-    ].join('\n'),
-    slow: '我传一下，稍等。',
-    properties: {
-      path: str('本地文件的完整路径'),
-      to_group: bool('true = 发到当前群；false = 私聊发给当前这个人'),
-    },
-    required: ['path'],
-    execute: async ({ path, to_group }, exec) => {
-      const chat = chatOfSession?.(sessionIdOf(exec))
-      if (!chat || chat.unsupportedGroup) return { ok: false, message: notWecomYet(chat) }
-      const c = cfg()
-      const allowed = c.features.sendFileToUser === 'all'
-        || (c.features.sendFileToUser === 'admin' && chat.isAdmin)
-      if (!allowed) return { ok: false, message: '当前设置只允许管理员发文件，让管理员在面板里放开。' }
-      const target = to_group && chat.kind === 'group' ? chat.chatId : (chat.kind === 'dm' ? chat.userId : chat.chatId)
-      try {
-        const r = await sendLocalFile(
-          { path, chatId: target, chatType: to_group && chat.kind === 'group' ? 2 : 1 },
-          { mcpFor, log: d.log },
-        )
-        return { ok: true, message: `已发出 ${r.fileName}（${(r.bytes / 1024).toFixed(0)} KB）。` }
-      } catch (error) {
-        return { ok: false, message: error.message }
-      }
-    },
-  }))
-
   // ── 微盘 ────────────────────────────────────────────────
   tools.push(defineTool({
     name: 'wecom_disk',
@@ -382,6 +348,7 @@ export function buildTools(d) {
       '操作企微微盘（上传大文件、搜文件）。走 MCP 的 disk 服务。',
       '注意：微盘**没有删除**接口，也没有「列出全部」，只能按关键词搜。',
       '上传后落在「共享空间」里，用 disk_files_search 才搜得到。',
+      '上传也是发文件，所以同样受「本机文件」的范围限制：只能传允许目录里的文件。',
     ].join('\n'),
     properties: {
       action: str('upload / search'),
@@ -390,11 +357,21 @@ export function buildTools(d) {
       folder_id: str('upload：目标文件夹 id，不填放我的空间'),
     },
     required: ['action'],
-    execute: async ({ action, path, keyword, folder_id }) => {
+    execute: async ({ action, path, keyword, folder_id }, exec) => {
       try {
         if (action === 'upload') {
           if (!path) return { ok: false, message: '要传哪个文件？给个路径。' }
-          const r = await uploadToDisk({ path, folderId: folder_id }, { mcpFor, log: d.log })
+          // 微盘上传也是「把本机文件弄出去」，护栏和发文件是同一个。
+          // 以前这条路径完全不查，等于给了个绕过目录表的后门：发文件被拦住了，
+          // 换个工具照样能把 .credentials.yaml 传上去变成链接。
+          const chat = chatOfSession?.(sessionIdOf(exec))
+          const c = cfg()
+          const level = localLevelOf(c, chat)
+          const blocked = localBlockedMessage(c, chat)
+          if (blocked) return { ok: false, message: blocked }
+          const full = resolveInRoots(cfgForLocalLevel(c, level), path)
+          if (!full.ok) return { ok: false, message: full.message }
+          const r = await uploadToDisk({ path: full.path, folderId: folder_id }, { mcpFor, log: d.log })
           return { ok: true, message: `已上传微盘。${JSON.stringify(r).slice(0, 300)}` }
         }
         if (!keyword) return { ok: false, message: '搜什么关键词？' }

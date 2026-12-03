@@ -11,7 +11,7 @@ process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'wecom-test-'))
 const { buildTools, sessionIdOf } = await import('../src/tools/wecom.js')
 
 const t = buildTools({
-  getConfig: () => ({ features: { memory: true, mcpSendAsMe: false, sendFileToUser: 'admin' } }),
+  getConfig: () => ({ features: { memory: true, mcpSendAsMe: false, localFileAccess: 'ownerAdmin', localFileScope: 'roots' } }),
   getClient: () => null,
   mcpFor: async () => null,
   memory: {},

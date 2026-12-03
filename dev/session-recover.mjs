@@ -102,10 +102,10 @@ const groupEntry = map.chats[`wecom:group:${ROOM}`]
 check(Boolean(dmEntry?.displayName), '建会话时把名字也存了（不用从 title 反解）', JSON.stringify(dmEntry))
 check(Boolean(groupEntry?.groupName), '群名也存了', JSON.stringify(groupEntry))
 
-// 拿到工具：wecom_send_file 是最能说明问题的一个（它要 chat.kind/chatId/isAdmin 全都对）
+// 拿到工具：wecom_send_local 是最能说明问题的一个（它要 chat.kind/chatId/isAdmin 全都对）
 const tools = host.tools
-const sendFile = tools.get('wecom_send_file')
-check(Boolean(sendFile), 'wecom_send_file 挂上了')
+const sendFile = tools.get('wecom_send_local')
+check(Boolean(sendFile), 'wecom_send_local 挂上了')
 
 // ---- 1. 重启：内存里那张表没了，只剩盘上的 sessions.json ----
 // 模拟方式：重新 apply 一次新宿主（同一个 DSH_HOME），旧内存全丢。
@@ -120,7 +120,7 @@ await sleep(300)
 
 // 重启之后：插件这边的内存全空 —— 没有 sessionChat、也没有给这个会话挂过工具。
 // 这跟真机一样：agent 是宿主管的、工具是插件挂的，插件一重载就全没了。
-check(!host2.tools.get('wecom_send_file'), '重启后这个会话上一件我们的工具都没有（真机就是这个状态）')
+check(!host2.tools.get('wecom_send_local'), '重启后这个会话上一件我们的工具都没有（真机就是这个状态）')
 
 /** 让某个会话「被打开」——触发 session/event，等价于从侧栏点开它 */
 function openSession(sid) {
@@ -135,8 +135,8 @@ const groupSid = groupEntry.sessionId
 
 // ---- 1. 私聊：点开就认领，工具补挂上 ----
 openSession(dmSid)
-for (let i = 0; i < 40 && !host2.tools.get('wecom_send_file'); i++) await sleep(100)
-const sendFile2 = host2.tools.get('wecom_send_file')
+for (let i = 0; i < 40 && !host2.tools.get('wecom_send_local'); i++) await sleep(100)
+const sendFile2 = host2.tools.get('wecom_send_local')
 check(Boolean(sendFile2), '从侧栏点开后工具自动补挂上了（不用等它再发一条企微消息）')
 
 // 关键：这时会话没有经过任何企微消息，sessionChat 是空的。

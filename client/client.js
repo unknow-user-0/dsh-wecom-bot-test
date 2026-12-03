@@ -437,7 +437,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
           'merge.enabled', 'merge.waitSec', 'merge.maxSec', 'merge.groupWaitSec', 'merge.groupMaxSec'],
         self: ['persona', 'botName', 'features.memory', 'memory.autoDistill', 'memory.mode',
           'memory.distillTimes', 'memory.flexIdleSec', 'memory.flexMinGapSec'],
-        features: ['features.browser', 'features.sendFileToUser', 'features.localFiles', 'localFileRoots', 'history',
+        features: ['features.browser', 'features.localFileAccess', 'features.localFileScope', 'localFileRoots', 'history',
           'merge.placeholder', 'merge.placeholderOn', 'merge.placeholderImage', 'merge.placeholderImageOn'],
       }
       const at = (obj, path) => path.split('.').reduce((v, k) => (v == null ? v : v[k]), obj)
@@ -1292,7 +1292,8 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
       // 这里只留「确实需要选」的东西。看视频、收文件、MCP 写、真人身份发消息都不再是开关 ——
       // 它们的边界由「是不是管理员」「是私聊还是群」决定，不靠用户记得去打开。
       const browserMode = draft.features?.browser || 'admin'
-      const localMode = draft.features?.localFiles || 'roots'
+      const localAccess = draft.features?.localFileAccess || 'ownerAdmin'
+      const localScope = draft.features?.localFileScope || 'roots'
       // 加目录的输入框。放组件里而不是全局：这是「正在填、还没保存」的草稿，
       // 跟着草稿走才不会被一次重新渲染清掉。
       const [localNewDir, setLocalNewDir] = useState('')
@@ -1323,36 +1324,78 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
 
         h(Card, {
           title: '本地文件',
-          hint: '让普通管理员也能读、看、发这台电脑上的文件。默认只能在下面列的目录里；主人的私聊不受这里限制。',
+          hint: '机器人能不能读、看、发这台电脑上的文件。群聊永远不做这些事。',
         },
+          h('div', { className: 'wb-dim wb-small', style: { marginBottom: 6 } }, '谁能用'),
           h('div', { className: 'wb-seg' },
             h('button', {
-              type: 'button', className: cx(localMode === 'off' && 'on'),
-              onClick: () => setD('features.localFiles', 'off'),
-            }, '谁都不能用'),
+              type: 'button', className: cx(localAccess === 'owner' && 'on'),
+              onClick: () => setD('features.localFileAccess', 'owner'),
+            }, '只有我'),
             h('button', {
-              type: 'button', className: cx(localMode === 'roots' && 'on'),
-              onClick: () => setD('features.localFiles', 'roots'),
-            }, '只能在指定目录'),
+              type: 'button', className: cx(localAccess === 'ownerAdmin' && 'on'),
+              onClick: () => setD('features.localFileAccess', 'ownerAdmin'),
+            }, '我和管理员'),
             h('button', {
-              type: 'button', className: cx(localMode === 'all' && 'on'),
+              type: 'button', className: cx(localAccess === 'all' && 'on'),
               onClick: () => {
-                // 全盘 = 把整台电脑交给管理员。这一步不该点一下就生效。
-                if (localMode === 'all') return
-                if (!confirm('放开全盘之后，管理员可以让机器人读这台电脑上任意位置的文件（包括浏览器配置、其他程序的密钥）。确定要放开吗？')) return
-                setD('features.localFiles', 'all')
+                // 所有人 = 任何能私聊到机器人的人都能指挥它翻这台电脑。
+                if (localAccess === 'all') return
+                if (!confirm('开了之后，任何能给机器人发私聊的人都能让它读这台电脑上的文件。确定吗？')) return
+                setD('features.localFileAccess', 'all')
               },
-            }, '全盘')),
+            }, '所有人')),
           h('div', { className: 'wb-dim wb-small', style: { marginTop: 8 } },
-            localMode === 'all'
-              ? '已放开全盘：管理员能读这台电脑上任意文件。要收回来就切回「只能在指定目录」。'
-              : localMode === 'off'
-                ? '管理员一个文件都碰不到。主人自己的私聊不受影响。'
-                : '管理员只能读下面这些目录里的文件。目录表空着 = 一个都读不了。'),
+            localAccess === 'all'
+              ? '任何私聊的人都能让它读文件 —— 这台电脑上的登录态、密钥也跟着对这些人可见。想清楚再留在这个档位。'
+              : localAccess === 'owner'
+                ? '只有你自己的私聊能用，管理员也用不了。'
+                : '你和普通管理员的私聊能用，其他人不行。默认就是这个。'),
+
+          h('div', { className: 'wb-dim wb-small', style: { margin: '12px 0 6px' } }, '能碰哪儿'),
+          h('div', { className: 'wb-seg' },
+            h('button', {
+              type: 'button', className: cx(localScope === 'roots' && 'on'),
+              onClick: () => setD('features.localFileScope', 'roots'),
+            }, '只在下面这些目录'),
+            h('button', {
+              type: 'button', className: cx(localScope === 'all' && 'on'),
+              onClick: () => {
+                // 全盘 = 把整台电脑交出去。这一步不该点一下就生效。
+                if (localScope === 'all') return
+                if (!confirm('放开全盘之后，管理员可以让机器人读这台电脑上任意位置的文件（包括浏览器配置、其他程序的密钥）。确定要放开吗？')) return
+                setD('features.localFileScope', 'all')
+              },
+            }, '整台电脑')),
+          h('div', { className: 'wb-dim wb-small', style: { marginTop: 8 } },
+            localScope === 'all'
+              ? '已放开全盘：能用的人可以读这台电脑上任意文件。要收回来就切回「只在下面这些目录」。'
+              : '能用的人只能读下面这些目录里的文件。目录表空着 = 一个都读不了。',
+            localAccess !== 'owner' && localScope === 'roots' && (draft.localFileRoots || []).length === 0
+              ? ' 现在没人能读文件。'
+              : ''),
 
           // 目录表只在「指定目录」这一档才有意义，别的档位下藏起来，
           // 免得用户以为「我列了目录却没生效」。
-          localMode === 'roots' ? h('div', { style: { marginTop: 12 } },
+          localScope === 'roots' ? h('div', { style: { marginTop: 12 } },
+            (Array.isArray(draft.localFileRoots) ? draft.localFileRoots : []).map((root, i) => {
+              // 目录存不存在要能一眼看出来：盘没挂上、路径打错一个字母，
+              // 面板上看着有这一行，实际一个文件都读不了 —— 那种「配了却不生效」
+              // 是最难自己查出来的。
+              const info = (st?.localRoots || []).find((r) => r.path === root)
+              const bad = info && !info.exists
+              return h('div', { className: 'wb-between', style: { marginBottom: 6 } }, 
+                h('div', { style: { minWidth: 0 } },
+                  h('div', { style: { fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all' } }, root),
+                  bad ? h('div', { className: 'wb-small', style: { color: '#dc2626' } }, '这个目录现在不在了（盘没挂上，或者路径打错了）') : null),
+                h('button', {
+                  type: 'button', className: 'wb-btn-sm',
+                  onClick: () => setD('localFileRoots', (draft.localFileRoots || []).filter((_, j) => j !== i)),
+                }, '删掉'))
+            }),
+            (draft.localFileRoots || []).length === 0
+              ? h('div', { className: 'wb-dim wb-small' }, '还没加目录 —— 现在一个文件都读不了。')
+              : null,
             (Array.isArray(draft.localFileRoots) ? draft.localFileRoots : []).map((root, i) => {
               // 目录存不存在要能一眼看出来：盘没挂上、路径打错一个字母，
               // 面板上看着有这一行，实际一个文件都读不了 —— 那种「配了却不生效」
@@ -1396,14 +1439,10 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
                   setD('localFileRoots', [...list, v])
                   setLocalNewDir('')
                 },
-              }, '加上'))) : null),
+              }, '加上'))) : null,
 
-        h(Card, { title: '谁能让机器人发文件', hint: '默认只给管理员。开放模式下建议保持默认，不然谁都能让它往群里甩文件。' },
-          h('div', { className: 'wb-seg' },
-            h('button', { type: 'button', className: cx(draft.features?.sendFileToUser === 'admin' && 'on'), onClick: () => setD('features.sendFileToUser', 'admin') }, '只有管理员'),
-            h('button', { type: 'button', className: cx(draft.features?.sendFileToUser === 'all' && 'on'), onClick: () => setD('features.sendFileToUser', 'all') }, '所有私聊')),
-          h('div', { className: 'wb-dim wb-small', style: { marginTop: 8 } },
-            '收文件是另一回事：私聊发来的都收，群里发的不收（这条不设开关）。')),
+            h('div', { className: 'wb-dim wb-small', style: { marginTop: 12 } },
+              '收文件是另一回事：私聊发来的都收，群里发的不收（这条不设开关）。')),
 
         h(Card, {
           title: '上下文补齐',

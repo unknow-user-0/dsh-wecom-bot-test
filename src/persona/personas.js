@@ -231,10 +231,11 @@ export function rulesText(kind, cfg) {
     // 模型说什么都越不过去）。写它的作用是省事：模型不知道边界在哪就会瞎试，
     // 每次被拒都是一次难看的往返。
     const roots = (Array.isArray(cfg.localFileRoots) ? cfg.localFileRoots : []).filter(Boolean)
-    const mode = cfg.features?.localFiles || 'roots'
-    const where = mode === 'off'
-      ? '- 你现在不能碰这台电脑上的文件（主人关掉了）。有人要你读/发文件，如实说不行。'
-      : mode === 'all'
+    const access = cfg.features?.localFileAccess || 'ownerAdmin'
+    const scope = cfg.features?.localFileScope || 'roots'
+    const where = access === 'owner'
+      ? '- 你现在不能碰这台电脑上的文件（主人把权限收成只有自己能用了）。有人要你读/发文件，如实说不行。'
+      : scope === 'all'
         ? '- 你能读这台电脑上的任意文件（主人放开了全盘），但只在管理员明确要你读某个文件时才读。'
         : roots.length
           ? `- 你能读这几个目录里的文件：${roots.join('、')}。别的地方一律不行。`

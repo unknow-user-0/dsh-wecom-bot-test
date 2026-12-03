@@ -23,7 +23,7 @@ const STATE = {
   ready: true, setupDone: true, guideDone: true, accessMode: 'whitelist', admins: 1,
   // 视频浏览自检：故意给「没装 yt-dlp」，让安装说明这条分支也被渲染测试覆盖
   video: { state: 'ok', ytdlp: { ok: false, path: '', set: false, reason: '没找到 yt-dlp' } },
-  localFiles: { mode: 'roots', roots: ['C:\\Users\\Haha\\Documents', 'D:\\不存在的盘\\资料'], allowed: true, canWrite: false },
+  localFiles: { access: 'ownerAdmin', scope: 'roots', roots: ['C:\\Users\\Haha\\Documents', 'D:\\不存在的盘\\资料'], allowed: true, canWrite: false },
   localRoots: [
     { path: 'C:\\Users\\Haha\\Documents', exists: true, isDir: true },
     { path: 'D:\\不存在的盘\\资料', exists: false, isDir: false, code: 'ENOENT' },
@@ -52,7 +52,7 @@ const CONFIG = {
   workspaceDir: 'C:\\Users\\Haha\\WeComBot\\chats',
   merge: { enabled: true, waitSec: 2.5, maxSec: 8, groupWaitSec: 5, groupMaxSec: 15, placeholderOn: true, placeholder: 'emmm...' },
   longTasks: false,
-  features: { browser: 'admin', memory: true, sendFileToUser: 'admin', localFiles: 'roots' },
+  features: { browser: 'admin', memory: true, localFileAccess: 'ownerAdmin', localFileScope: 'roots' },
   // 一个真存在的目录 + 一个故意不存在的：面板要把「这个目录现在不在了」渲染出来，
   // 那条红字是用户唯一能自己发现「配了却不生效」的地方，不能只靠肉眼猜。
   localFileRoots: ['C:\\Users\\Haha\\Documents', 'D:\\不存在的盘\\资料'],
@@ -658,22 +658,37 @@ async function main() {
     } else console.log('  ✅ 四档模型按体积从小到大排（好让人按等待时间挑）')
   }
 
-  // 「本地文件」卡：三档 + 目录表 + 「这个目录不在了」的红字。
+  // 「本地文件」卡：一张卡两个维度 —— 谁能用 × 能碰哪儿，外加目录表与失效红字。
   // 最后那条尤其要守：目录失效时界面上还留着那一行、开关也开着，
   // 管理员发文件会一直失败，而主人看不出哪里错了。
   {
     const f = readFileSync(join(OUT, '功能.html'), 'utf8')
     const must = [
       ['本地文件', '本地文件卡'],
-      ['谁都不能用', 'off 档'],
-      ['只能在指定目录', 'roots 档'],
-      ['全盘', 'all 档'],
+      // 两个维度必须都画出来，而且措辞不能混（以前是「谁能用 / 全盘」挤在同一个分段里）
+      ['谁能用', '「谁能用」这一段'],
+      ['只有我', 'access=owner 档'],
+      ['我和管理员', 'access=ownerAdmin 档'],
+      ['所有人', 'access=all 档'],
+      ['能碰哪儿', '「能碰哪儿」这一段'],
+      ['只在下面这些目录', 'scope=roots 档'],
+      ['整台电脑', 'scope=all 档'],
+      // 老的两张卡不能再出现（合并的意义就在这）
+      ['谁能让机器人发文件', '旧的「谁能发文件」卡已经并进来了'],
       ['C:\\Users\\Haha\\Documents', '目录表里的路径'],
       ['这个目录现在不在了', '目录失效的红字提示'],
       ['还没允许任何目录', '空目录表时不要误导'],
     ]
     for (const [needle, what] of must) {
-      if (!f.includes(needle)) {
+      // 旧卡名是「必须不存在」，其余是「必须存在」
+      const shouldBeGone = needle === '谁能让机器人发文件'
+      const hit = f.includes(needle)
+      if (shouldBeGone) {
+        if (hit) { console.log(`  ❌ 功能页还有旧卡：${what}`); bad++ }
+        else console.log(`  ✅ 功能页没有旧卡：${what}`)
+        continue
+      }
+      if (!hit) {
         // 空目录表那句只有在表为空时才出现，这个桩里表不空 —— 不算失败。
         if (needle === '还没允许任何目录') { console.log(`  ⏭  跳过：${what}（这个桩里目录表非空）`); continue }
         console.log(`  ❌ 功能页缺了：${what}（找不到「${needle}」）`); bad++
