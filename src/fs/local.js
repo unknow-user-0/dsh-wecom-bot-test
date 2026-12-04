@@ -21,8 +21,35 @@ import { normalizeRoots, isOwner } from '../core/config.js'
 
 const WIN = platform === 'win32'
 
-/** 'all' 档的根。不是 '' 也不是 '/'，因为后面 inside() 要按分隔符比前缀。 */
-const ROOT_ALL = WIN ? 'C:\\' : '/'
+// 'all' 档的根 = 这台电脑上真实存在的所有盘符根。
+//
+// 为什么不能写死一个 'C:\'（0.2.4 就是这么写的，线上事故）：
+//   1. 用户的数据经常根本不在 C 盘 —— 写死 C 盘等于「全盘」只放开了系统盘；
+//   2. 更糟的是 inside() 里拼前缀时把 'C:\' 又补了一个分隔符，变成 'C:\\'，
+//      结果连 C 盘自己的子目录都全被拒 —— 全盘档 = 一个文件都碰不了。
+// 盘符列表不缓存太久：插上 U 盘、挂载网络盘之后应该很快能认到。
+let allRootsCache = { at: 0, roots: [] }
+const ALL_ROOTS_TTL_MS = 30 * 1000
+
+function allRoots() {
+  if (!WIN) return ['/']
+  const now = Date.now()
+  if (now - allRootsCache.at < ALL_ROOTS_TTL_MS && allRootsCache.roots.length) return allRootsCache.roots
+  const roots = []
+  for (let c = 'A'.charCodeAt(0); c <= 'Z'.charCodeAt(0); c++) {
+    const root = `${String.fromCharCode(c)}:\\`
+    try {
+      // 只认「盘在不在」，不看能不能读：有的盘（光驱空仓、BitLocker 锁着）会拒绝列目录，但它仍然是盘。
+      if (statSync(root).isDirectory()) roots.push(root)
+    } catch {
+      // 不存在的盘符走这里，正常。
+    }
+  }
+  // 一个都没认到也要给个兜底，否则全盘档会退化成「谁也用不了」，比报错更难查。
+  if (!roots.length) roots.push('C:\\')
+  allRootsCache = { at: now, roots }
+  return roots
+}
 
 /** 文本文件一次最多读这么多；更大的不整份读（读进来也是把上下文撑爆）。 */
 export const MAX_TEXT_BYTES = 2_000_000
@@ -99,7 +126,7 @@ export function canUseLocal(cfg, level, kind = 'dm') {
 
 /** 这一档实际允许的根目录列表。roots 档取目录表，all 档换成盘符根。 */
 export function rootsOf(cfg) {
-  if (scopeOf(cfg) === 'all') return [ROOT_ALL]
+  if (scopeOf(cfg) === 'all') return allRoots()
   return normalizeRoots(cfg?.localFileRoots)
 }
 
@@ -190,14 +217,22 @@ function trimSlash(p) {
  * Windows 上大小写不敏感 —— 用户填 C:\Users 而系统给 c:\users 是常事，
  * 按大小写敏感比会把人挡在外面，而且报错信息看起来毫无道理。
  */
+/**
+ * 路径在不在某个根下面。
+ *
+ * 坑在「根本身就是分隔符结尾」这件事上：Windows 的盘符根 'C:\' 已经带了分隔符，
+ * 再拼一次 sep 就成了 'C:\\'，于是 'C:\Users' 不以 'C:\\' 开头，全盘档全线拒绝。
+ * 所以这里按「根的尾巴上有没有分隔符」决定要不要补，而不是无条件补。
+ */
 function inside(root, full) {
   const r = trimSlash(root)
   const f = trimSlash(full)
   if (!r || !f) return false
   const same = WIN ? f.toLowerCase() === r.toLowerCase() : f === r
   if (same) return true
-  const prefix = WIN ? f.toLowerCase().startsWith(r.toLowerCase() + sep) : f.startsWith(r + '/')
-  return prefix
+  const sepNeeded = (p) => !(p.endsWith(sep) || p.endsWith('/'))
+  const head = WIN ? r.toLowerCase() + (sepNeeded(r) ? sep : '') : r + (sepNeeded(r) ? '/' : '')
+  return WIN ? f.toLowerCase().startsWith(head) : f.startsWith(head)
 }
 
 /**

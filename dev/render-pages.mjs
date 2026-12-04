@@ -159,6 +159,9 @@ const ROUTES = {
   '/deps': { ok: true, deps: {
     ffmpeg: { id: 'ffmpeg', name: 'ffmpeg', ok: false, path: '', code: 'ENOENT', checked: 6, probe: '', needRestart: false, canDownload: true, hint: '视频抽帧需要它。' },
     ytdlp: { id: 'ytdlp', name: 'yt-dlp', ok: true, path: 'D:\\tools\\yt-dlp.exe', code: 'OK', checked: 4, needRestart: true, canDownload: true, hint: '下 B 站这类链接要用它。' },
+    // storyboard 故意给一个「版本对得上」的实例：要渲染出「已安装 0.7.4」、
+    // 「本插件要求 ^0.7.4」和那条 pnpm 更新命令，且不能出现版本对不上的黄字。
+    storyboard: { id: 'storyboard', name: 'dsh-video-storyboard', ok: true, version: '0.7.4', wanted: '^0.7.4', path: 'C:\\Users\\Haha\\.dsh\\profiles\\desktop\\node_modules\\dsh-video-storyboard', code: 'OK', canDownload: false, canUpdate: true, hint: '看视频本身要靠它。' },
     sources: { ffmpeg: [{ id: 'btbn-gh', label: 'BtbN（走 gh-proxy 加速）', host: 'gh-proxy.com', custom: false }], ytdlp: [{ id: 'gh-proxy', label: 'GitHub（走 gh-proxy 加速）', host: 'gh-proxy.com', custom: false }] },
     destDir: 'C:\\Users\\Haha\\.dsh\\tools',
     lastCheckAt: now - 60e3,
@@ -667,8 +670,8 @@ async function main() {
       ['本地文件', '本地文件卡'],
       // 两个维度必须都画出来，而且措辞不能混（以前是「谁能用 / 全盘」挤在同一个分段里）
       ['谁能用', '「谁能用」这一段'],
-      ['只有我', 'access=owner 档'],
-      ['我和管理员', 'access=ownerAdmin 档'],
+      ['主人', 'access=owner 档'],
+      ['主人和管理员', 'access=ownerAdmin 档'],
       ['所有人', 'access=all 档'],
       ['能碰哪儿', '「能碰哪儿」这一段'],
       ['只在下面这些目录', 'scope=roots 档'],
@@ -678,6 +681,10 @@ async function main() {
       ['C:\\Users\\Haha\\Documents', '目录表里的路径'],
       ['这个目录现在不在了', '目录失效的红字提示'],
       ['还没允许任何目录', '空目录表时不要误导'],
+      // 排查卡搬进这张卡了：用户遇到「发不出去」来的是这一页，不是日志页
+      ['排查：图片和文件发得出去吗', '排查卡（从日志页搬进本地文件卡）'],
+      ['开始检查', '排查卡的按钮'],
+      ['单个最多 20 MB', '文件大小上限写在界面上'],
     ]
     for (const [needle, what] of must) {
       // 旧卡名是「必须不存在」，其余是「必须存在」
@@ -694,6 +701,19 @@ async function main() {
         console.log(`  ❌ 功能页缺了：${what}（找不到「${needle}」）`); bad++
       } else console.log(`  ✅ 功能页有：${what}`)
     }
+  }
+
+  // 「日志」页：排查卡必须已经搬走了（挪进了功能页的本地文件卡）。
+  // 这条和上面「功能页必须有排查卡」是一对 —— 只测一边的话，
+  // 复制一份出来两处都有也能过，用户会看到两个一模一样的按钮。
+  {
+    const lg = readFileSync(join(OUT, '日志.html'), 'utf8')
+    for (const [needle, what] of [['排查：图片和文件发得出去吗', '排查卡'], ['开始检查', '排查卡的按钮']]) {
+      if (lg.includes(needle)) { console.log(`  ❌ 日志页还留着${what}（应该已经搬去功能页了）`); bad++ }
+      else console.log(`  ✅ 日志页没有${what}（已经搬去功能页）`)
+    }
+    if (!lg.includes('插件日志')) { console.log('  ❌ 日志页连插件日志卡都没了'); bad++ }
+    else console.log('  ✅ 日志页还有插件日志卡')
   }
 
   // 「依赖」页：两样外部程序必须都在，每样都要有三个按钮，标题不许再带括号解释。
@@ -724,6 +744,23 @@ async function main() {
       if (!d.includes(needle)) { console.log(`  ❌ 依赖页语音服务缺了：${what}（找不到「${needle}」）`); bad++ }
       else console.log(`  ✅ 依赖页语音服务有：${what}`)
     }
+
+    // dsh-video-storyboard：老大要求放进依赖页，方便后续更新。
+    // 它不是「外部程序」（是 npm 包），所以不能给它「下载」「手动连接」按钮，
+    // 只能给版本号 + 一条能复制走的 pnpm 命令。三条都得真渲染出来。
+    for (const [needle, what] of [
+      ['dsh-video-storyboard', 'storyboard 这一行'],
+      ['已安装 0.7.4', 'storyboard 的版本号'],
+      ['本插件要求：^0.7.4', 'storyboard 的版本要求'],
+      ['pnpm add dsh-video-storyboard@latest', 'storyboard 的更新命令'],
+      ['复制更新命令', 'storyboard 的复制按钮'],
+    ]) {
+      if (!d.includes(needle)) { console.log(`  ❌ 依赖页缺了：${what}（找不到「${needle}」）`); bad++ }
+      else console.log(`  ✅ 依赖页有：${what}`)
+    }
+    // 版本对得上时不能出现那句黄字提醒 —— 那会在每次打开面板时都喊「可能对不上」
+    if (d.includes('版本可能对不上')) { console.log('  ❌ 版本对得上却提示「可能对不上」'); bad++ }
+    else console.log('  ✅ storyboard 版本对得上时不误报')
   }
 
   // 引导向导：依赖这一屏是这次新加的，最容易出两种错 ——

@@ -19,7 +19,19 @@ import { basename, extname } from 'node:path'
 import { asLog } from '../core/safe.js'
 import { withChatId, isInvalidChatId } from './chatid.js'
 
-/** 单文件上限：草稿里定 20 MB，base64 后约 27 MB，还在 MCP 请求体承受范围内 */
+/**
+ * 单文件上限：20 MiB。
+ *
+ * 这不是我们自己挑的数字，是企微「文件素材」的服务端硬上限 ——
+ * 实测 20 MB 能过，20.5 MB 就报 `invalid file size (errcode 40006)`，
+ * 二分到 0.25 MB 精度也没找到比 20 MiB 更高的边界。
+ * 所以这里卡死 20 MiB：卡在 20 和 50 之间任何一个数都是白卡，
+ * 用户会先传上去、再被服务端拒，还得猜是为什么。
+ *
+ * 顺带一提：46 MB 左右会先撞另一道墙（`total_size ... no more than 29000000`，
+ * errcode 40058），那道墙比 20 MiB 高，轮不到它管我们。
+ * base64 之后约 27 MB，还在 MCP 请求体的承受范围内。
+ */
 export const MAX_FILE_BYTES = 20 * 1024 * 1024
 /** 图片压到这个预算内（企微图片有自己的限制，超了会失败） */
 const IMAGE_BUDGET = 1_400_000

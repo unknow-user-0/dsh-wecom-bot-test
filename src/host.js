@@ -46,7 +46,7 @@ import { buildTools } from './tools/wecom.js'
 import { buildBrowserTools } from './tools/browser.js'
 import { buildLocalTools } from './tools/local.js'
 import { localFsState, rootsOf, describeRoot, canUseLocal } from './fs/local.js'
-import { buildVideoTools } from './tools/video.js'
+import { buildVideoTools, findVideoPlugin } from './tools/video.js'
 import { createBrowserManager } from './browser/manager.js'
 import { createVideoLogin } from './video/login.js'
 import { exposeYtdlp, exposeFfmpeg } from './video/binaries.js'
@@ -1106,6 +1106,9 @@ export function apply(ctx) {
     depsCache = depsSnapshot({
       manualDirs: cfg.deps?.manualDirs || {},
       boot: { ffmpeg: ffmpegInfo?.path || '', ytdlp: ytdlpInfo?.path || '' },
+      // 直接复用看视频那套查找：面板说「装了」就必须真的挂得上工具，
+      // 两边各写一套解析迟早出现「显示已安装但视频工具一个都没有」。
+      findStoryboard: () => findVideoPlugin(),
     })
     return depsCache
   }

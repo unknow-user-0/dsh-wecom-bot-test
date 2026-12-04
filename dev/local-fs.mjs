@@ -79,7 +79,16 @@ ok('group 下 admin 拿不到（哪怕 all）', canUseLocal(cfgWith('roots', [al
 
 ok('roots + 空表 = 目录这层不通', localFsState(cfgWith('roots', [])).allowed === false)
 ok('roots + 有目录 = 通', localFsState(cfg).allowed === true)
-ok('all 时 roots 是盘符根', localFsState(cfgWith('all', [])).roots.length === 1)
+ok('all 时 roots 是真实盘符根（不是写死的 C:\\）', (() => {
+  const roots = localFsState(cfgWith('all', [])).roots
+  if (!WIN) return roots.length === 1 && roots[0] === '/'
+  // 0.2.4 的线上事故就出在这里：写死一个 'C:\'，再加上 inside() 拼出双反斜杠，
+  // 全盘档连 C 盘自己的子目录都拒。断言收紧成「根必须是 X:\ 的形状，且本进程所在的盘要在里面」。
+  if (!roots.length) return false
+  if (!roots.every((r) => /^[A-Za-z]:\\$/.test(r))) return false
+  const here = process.cwd().slice(0, 3).toUpperCase()
+  return roots.map((r) => r.toUpperCase()).includes(here)
+})())
 ok('all 时即使目录表空也算通', localFsState(cfgWith('all', [])).allowed === true)
 ok('canWrite 现在是 false（写能力还没做）', localFsState(cfg).canWrite === false)
 ok('非法 scope 回落 roots', localFsState(cfgWith('乱写', [])).scope === 'roots')
@@ -124,6 +133,22 @@ for (const [name, p] of denied) {
 if (WIN) {
   const r = resolveInRoots(cfg, allowed.toUpperCase())
   ok('大小写不同仍认（Windows）', r.ok === true, r.message)
+}
+
+// 全盘档：不能用「盘符根被拒」那套断言 —— 那是 roots 档的规矩。
+// 这一组专门守 0.2.4 的线上事故：scope=all 时 C 盘子目录必须放行，
+// 而且**所有**本机盘符都要放行，不能只认 C 盘。
+if (WIN) {
+  const allCfg = cfgWith('all', [])
+  const rootsAll = localFsState(allCfg).roots
+  ok('全盘档：C 盘子目录放行（0.2.4 就死在这）', resolveInRoots(allCfg, 'C:\\Windows\\win.ini').ok === true)
+  ok('全盘档：用户目录放行', resolveInRoots(allCfg, join(process.env.USERPROFILE || 'C:\\', '.dsh')).ok === true)
+  ok('全盘档：不是只有 C 盘', rootsAll.length >= 1 && rootsAll.every((r) => /^[A-Za-z]:\\$/.test(r)))
+  for (const r of rootsAll) {
+    ok(`全盘档：${r} 下的子路径放行`, resolveInRoots(allCfg, join(r, '__probe__', 'x.txt')).ok === true)
+  }
+  // 反过来：roots 档下这些必须仍然被拒（修 all 不能把 roots 也一起放开）
+  ok('roots 档下 C 盘子目录仍然被拒', resolveInRoots(cfg, 'C:\\Windows\\win.ini').ok === false)
 }
 
 console.log('\n⑤ 符号链接逃逸（在允许的目录里放一个指向外面的链接）')

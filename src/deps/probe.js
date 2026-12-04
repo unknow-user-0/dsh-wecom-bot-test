@@ -9,8 +9,9 @@
 // 的 `export const DEFAULT_FFMPEG`），所以检测到的新路径要等 DSH 重启后才会被上游用上。
 // 面板会把这句话写明白，不能让人以为点完就好了。
 
-import { statSync } from 'node:fs'
-import { join } from 'node:path'
+import { statSync, readFileSync } from 'node:fs'
+import { join, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { ffmpegCandidates, ytdlpCandidates } from '../video/binaries.js'
 
@@ -126,6 +127,59 @@ function probeSibling(binPath, winName, posixName) {
 }
 
 /**
+ * dsh-video-storyboard 装没装、装的哪一版。
+ *
+ * 它跟 ffmpeg 不是一类东西：ffmpeg 是「一个可执行文件，下载解压就能用」，
+ * 它是**一个 npm 包**，装在哪里取决于用户在哪个 profile 里装的，更新也要走包管理器。
+ * 但用户眼里都一样：「看视频这个功能要的那件东西在不在」。
+ *
+ * 为什么必须放进依赖页：它缺了之后的表现是「发视频过来没反应、日志里一行 warn」，
+ * 用户根本不会想到是少装了一个 npm 包 —— 而这里能直接告诉他「没装 / 装的是 0.7.4」。
+ *
+ * 探测顺序和 tools/video.js 的 findVideoPlugin 一致性很重要：这里说「装了」，
+ * 那边就必须能找到，否则面板显示已安装、实际没有视频工具，比单纯不显示更糟。
+ * 所以这里直接复用它那一套解析（而不是自己再写一遍 require.resolve）。
+ */
+export function probeStoryboard({ find = null, wantedRange = '' } = {}) {
+  if (typeof find !== 'function') {
+    return { id: 'storyboard', name: 'dsh-video-storyboard', ok: false, version: '', path: '', code: 'ENOENT', wanted: wantedRange }
+  }
+  const found = find()
+  if (!found) {
+    return { id: 'storyboard', name: 'dsh-video-storyboard', ok: false, version: '', path: '', code: 'ENOENT', wanted: wantedRange }
+  }
+  // found.dir 是包的安装目录，版本从它自己的 package.json 读（不猜、不从 lock 里翻）
+  let version = ''
+  try {
+    version = JSON.parse(readFileSync(join(found.dir, 'package.json'), 'utf8')).version || ''
+  } catch {}
+  return { id: 'storyboard', name: 'dsh-video-storyboard', ok: true, version, path: found.dir, code: 'OK', wanted: wantedRange }
+}
+
+/**
+ * 本插件自己声明的 dsh-video-storyboard 版本范围。
+ *
+ * 面板要显示「你现在 0.7.4，这个插件要 ^0.7.4」，用户才知道该升还是够用。
+ * 从自己的 package.json 读而不是写死常量：写死之后改依赖忘了改这里，
+ * 面板会给出一个和实际安装条件不符的建议，比不显示更误导。
+ */
+export function storyboardWantedRange() {
+  try {
+    const self = JSON.parse(readFileSync(join(pkgDir(), 'package.json'), 'utf8'))
+    return self.optionalDependencies?.['dsh-video-storyboard']
+      || self.dependencies?.['dsh-video-storyboard']
+      || ''
+  } catch {
+    return ''
+  }
+}
+
+function pkgDir() {
+  // src/deps/probe.js → 插件根
+  return join(dirname(fileURLToPath(import.meta.url)), '..', '..')
+}
+
+/**
  * 三样依赖的汇总状态。
  *
  * ASR 不走「找文件」这条路：它是个 HTTP 服务（本机 whisper-server 或云端），
@@ -133,7 +187,7 @@ function probeSibling(binPath, winName, posixName) {
  *
  * @param {{asr?: object, manualDirs?: {ffmpeg?:string, ytdlp?:string}, boot?: {ffmpeg?:string, ytdlp?:string}}} o
  */
-export function depsSnapshot({ manualDirs = {}, boot = {}, env = process.env } = {}) {
+export function depsSnapshot({ manualDirs = {}, boot = {}, env = process.env, findStoryboard = null } = {}) {
   const ffmpeg = probeFfmpegDeps({
     extraDirs: manualDirs.ffmpeg ? [manualDirs.ffmpeg] : [],
     bootPath: boot.ffmpeg || '',
@@ -144,6 +198,7 @@ export function depsSnapshot({ manualDirs = {}, boot = {}, env = process.env } =
     bootPath: boot.ytdlp || '',
     env,
   })
+  const storyboard = probeStoryboard({ find: findStoryboard, wantedRange: storyboardWantedRange() })
   return {
     ffmpeg: {
       ...ffmpeg,
@@ -154,6 +209,13 @@ export function depsSnapshot({ manualDirs = {}, boot = {}, env = process.env } =
       ...ytdlp,
       canDownload: true,
       hint: 'B 站这类站点的链接要用它下载；抖音走插件自己的浏览器，不需要它。',
+    },
+    storyboard: {
+      ...storyboard,
+      // 它不是「下载一个 exe」能解决的：npm 包，要在装插件的地方用包管理器装/升。
+      canDownload: false,
+      canUpdate: true,
+      hint: '看视频本身要靠它（抽帧、生成分镜）。没装的话，发视频过来会没反应。',
     },
     // 语音转文字**不在这里**。
     //

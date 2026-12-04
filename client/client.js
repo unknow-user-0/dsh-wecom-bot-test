@@ -129,6 +129,32 @@ window.__ModuleLoader__.load({
     // 只有出现了压根不属于时间的字符（字母之类）才值得提醒 —— 那才是真写错了。
     const timeListPending = (raw) => /^[0-9:\s,，]*$/.test(String(raw || ''))
 
+    // ---- dsh-video-storyboard 的「更新」怎么给 ----
+    // 它是 npm 包，装在各 profile 的 node_modules 里，面板不能替他跑包管理器
+    // （宿主进程去调 pnpm 会有锁、权限、PATH 三堆麻烦，而且装到哪个 profile 也得人定）。
+    // 所以这里只做两件事：告诉他「装在哪儿」、把命令拼好让他复制。
+    const storyboardCmd = (d) => {
+      const dir = String(d?.path || '').replace(/[\\/]node_modules[\\/]dsh-video-storyboard.*$/, '')
+      const where = dir || '<DSH 的 profile 目录>'
+      return 'cd "' + where + '" && pnpm add dsh-video-storyboard@latest'
+    }
+    const satisfiesRange = (version, range) => {
+      // 只认 ^x.y.z / ~x.y.z / x.y.z 三种写法，够用了 —— 这是给面板看的一句话，
+      // 不是包管理器的完整 semver 实现。认不出来的范围一律当「对得上」，
+      // 免得因为解析不了就吓用户说版本不对。
+      const v = /^(\d+)\.(\d+)\.(\d+)/.exec(String(version || ''))
+      const r = /^[\^~]?(\d+)\.(\d+)\.(\d+)/.exec(String(range || ''))
+      if (!v || !r) return true
+      const [vM, vm, vp] = [Number(v[1]), Number(v[2]), Number(v[3])]
+      const [rM, rm, rp] = [Number(r[1]), Number(r[2]), Number(r[3])]
+      const caret = String(range).startsWith('^')
+      const tilde = String(range).startsWith('~')
+      if (caret && rM === 0) return vM === 0 && vm === rm && vp >= rp
+      if (caret) return vM === rM && (vm > rm || (vm === rm && vp >= rp))
+      if (tilde) return vM === rM && vm === rm && vp >= rp
+      return vM === rM && vm === rm && vp === rp
+    }
+
     const numText = (n) => {
       const v = Number(n) || 0
       if (v >= 1e8) return (v / 1e8).toFixed(v % 1e8 ? 1 : 0) + ' 亿'
@@ -849,6 +875,12 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
               // 按钮叫「个人配置」了，这块得自己站出来说一句「这是 MCP」，
               // 否则展开后一堆服务标签没头没尾，看不出是配什么的。
               h('div', { className: 'wb-hint', style: { marginBottom: 8, fontWeight: 600, color: 'var(--wb-text)' } }, 'MCP 服务'),
+              // 授权有效期这件事必须写在最前面，而且要说清「到期不用重新填链接」。
+              // 真实场景：一周后机器人突然读不了群历史、发不了文件，用户的第一反应是
+              // 「地址填错了 / key 失效了」，于是把辛苦找来的 apikey 重新翻一遍再贴一次 ——
+              // 其实只要点一下授权入口刷新就行，链接一个字都不用改。
+              h('div', { className: 'wb-hint', style: { marginBottom: 8 } },
+                '企微的 MCP 授权只管一周，到期后这一项会开始报「没权限」。到时候点「去企微授权」重新授权就行 —— 地址和 apikey 都不用改、不用重填。'),
               h('div', { className: 'wb-row', style: { marginBottom: 8 } },
                 h('div', { className: 'wb-seg' }, (services || []).map((s) => h('button', {
                   key: s.id, type: 'button', className: cx(mcpTab === s.id && 'on'),
@@ -1331,11 +1363,11 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
             h('button', {
               type: 'button', className: cx(localAccess === 'owner' && 'on'),
               onClick: () => setD('features.localFileAccess', 'owner'),
-            }, '只有我'),
+            }, '主人'),
             h('button', {
               type: 'button', className: cx(localAccess === 'ownerAdmin' && 'on'),
               onClick: () => setD('features.localFileAccess', 'ownerAdmin'),
-            }, '我和管理员'),
+            }, '主人和管理员'),
             h('button', {
               type: 'button', className: cx(localAccess === 'all' && 'on'),
               onClick: () => {
@@ -1442,7 +1474,16 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
               }, '加上'))) : null,
 
             h('div', { className: 'wb-dim wb-small', style: { marginTop: 12 } },
-              '收文件是另一回事：私聊发来的都收，群里发的不收（这条不设开关）。')),
+              '收文件是另一回事：私聊发来的都收，群里发的不收（这条不设开关）。'),
+
+            // 上限写在界面上，别只写在报错里：用户往往是「点了发、等到失败」才知道有这回事。
+            // 20 MB 是企微「文件素材」的服务端硬上限（20.5 MB 起就 40006），不是我们自己设的。
+            h('div', { className: 'wb-dim wb-small', style: { marginTop: 4 } },
+              '发出去的文件单个最多 20 MB（企微那边的硬上限）。更大的先传到微盘，再把链接发过去。'),
+
+            // 排查入口就放在管这件事的卡片里：用户遇到「发不出去」，
+            // 来的是这一页；以前藏在日志页，等于让他先翻日志才找得到。
+            h(Diagnose, { toast, bare: true })),
 
         h(Card, {
           title: '上下文补齐',
@@ -1462,7 +1503,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
         },
           h('div', { className: 'wb-between' },
             h('div', null,
-              h('div', null, '先回一句文字'),
+              h('div', null, '先回一句话'),
               h('div', { className: 'wb-dim wb-small' }, '开：收到就先回下面这句；关：不发文字')),
             h(Switch, { on: draft.merge?.placeholderOn !== false, onChange: (v) => setD('merge.placeholderOn', v) })),
           // 关着也留着输入框：先想好要说什么、再打开，比「打开→改字→关掉」顺。
@@ -1556,7 +1597,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
       return h('div', { style: { marginTop: 16, paddingTop: 16, borderTop: '1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.2))' } },
         h('div', { className: 'wb-between' },
           h('div', null,
-            h('div', null, '预回复补一张图'),
+            h('div', null, '先回一张图'),
             h('div', { className: 'wb-dim wb-small' },
               canUpload === null
                 ? '企微的图片只认 media_id，需要 disk / mail / doc 里至少配一个 MCP 服务。'
@@ -1940,10 +1981,20 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
             h('div', { className: 'wb-dim wb-small' }, st?.message || '读取中…')),
           h('div', { style: { display: 'flex', gap: 6 } },
             st?.manageStart ? h(Btn, { kind: 'ghost', sm: true, disabled: !!busy, onClick: () => void start() },
-              busy === 'start' ? '启动中…' : '启动服务') : null,
-            h(Btn, { kind: 'ghost', sm: true, onClick: () => void showHint() }, hint ? '收起安装说明' : '没有服务？看怎么装'))),
+              busy === 'start' ? '启动中…' : '启动服务') : null)),
 
         installBlock,
+
+        // 「没有服务？看怎么装」+ 它展开的说明必须紧挨着。
+        // 以前说明渲染在整张卡最底下，中间隔着本机发现、四个输入框和保存按钮：
+        // 点了按钮，内容出现在很远的下方，看着像「点了没反应」。
+        h('div', { style: { marginTop: 10 } },
+          h(Btn, { kind: 'ghost', sm: true, onClick: () => void showHint() }, hint ? '收起安装说明' : '没有服务？看怎么装'),
+          hint ? h('div', { style: { marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--wb-line, #eee)' } },
+            h('div', { className: 'wb-small', style: { fontWeight: 600, marginBottom: 6 } }, hint.title || '怎么装'),
+            (hint.options || []).map((o) => h('div', { key: o.id, style: { marginBottom: 8 } },
+              h('div', { className: 'wb-small', style: { fontWeight: 600 } }, o.name),
+              h('div', { className: 'wb-dim wb-small' }, o.detail)))) : null),
 
         // 本机已有的 ASR 部署：一键把它配进来
         (st?.discovery || []).length
@@ -1965,12 +2016,6 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
             h('input', { className: 'wb-input', type: 'password', placeholder: st?.keySet ? '（已保存，不填就是不改）' : '', value: form.key, onChange: (e) => setForm({ ...form, key: e.target.value }) }))),
         h('div', { style: { marginTop: 8 } },
           h(Btn, { kind: 'primary', sm: true, disabled: !!busy, onClick: () => void save() }, busy === 'save' ? '保存中…' : '保存')),
-
-        hint ? h('div', { style: { marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--wb-line, #eee)' } },
-          h('div', { className: 'wb-small', style: { fontWeight: 600, marginBottom: 6 } }, hint.title || '怎么装'),
-          (hint.options || []).map((o) => h('div', { key: o.id, style: { marginBottom: 8 } },
-            h('div', { className: 'wb-small', style: { fontWeight: 600 } }, o.name),
-            h('div', { className: 'wb-dim wb-small' }, o.detail)))) : null,
 
         st?.file ? h('div', { className: 'wb-dim wb-small', style: { marginTop: 10 } }, '配置文件：' + st.file) : null)
       if (bare) return h('div', null,
@@ -2019,7 +2064,6 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
         return r
       }, [])
       useEffect(() => { void load() }, [load])
-
       // 有下载在跑就 1 秒问一次进度；没有就停 —— 不轮询等于白占内存
       useEffect(() => {
         if (!job || job.done) return undefined
@@ -2059,6 +2103,18 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
         else toast(r?.message || '保存失败', 'err')
       }
 
+      // 复制更新命令：不给「一键更新」按钮是故意的（见 rowOf 里那段注释）。
+      // 剪贴板拿不到时退化成把命令显示出来让用户自己选，不能只弹一个「复制失败」。
+      const copyUpdateCmd = async (d) => {
+        const cmd = storyboardCmd(d)
+        try {
+          await navigator.clipboard.writeText(cmd)
+          toast('命令已复制，粘到终端里跑完记得重启 DSH', 'ok')
+        } catch {
+          toast('复制不了（浏览器不让），命令就在下面那行，自己选一下', 'err')
+        }
+      }
+
       const download = async (dep) => {
         setBusy(dep)
         const r = await post('/deps/download', { dep })
@@ -2070,7 +2126,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
         if (!d) return null
         const okColor = d.ok ? '#16a34a' : '#dc2626'
         const status = d.ok
-          ? (d.code === 'EACCES' || d.code === 'EPERM' ? '找得到但读不到' : '已安装')
+          ? (d.code === 'EACCES' || d.code === 'EPERM' ? '找得到但读不到' : (d.id === 'storyboard' && d.version ? '已安装 ' + d.version : '已安装'))
           : '没装'
         return h('div', { key: d.id, style: { borderTop: '1px solid var(--wb-line, #eee)', paddingTop: 12, marginBottom: 16 } },
           h('div', { className: 'wb-between', style: { marginBottom: 6, gap: 8, flexWrap: 'wrap' } },
@@ -2084,14 +2140,25 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
                 sm: true, kind: 'primary',
                 disabled: busy === d.id || (job && !job.done),
                 onClick: () => void download(d.id),
-              }, d.ok ? '重新下载' : '下载') : null)),
-
+              }, d.ok ? '重新下载' : '下载') : null,
+              // npm 包装不进去：它不像 exe 那样能塞进 ~/.dsh/tools 就算完事，
+              // 得让装它的那个包管理器知道（否则下次装插件/升级又被覆盖）。
+              // 所以这里只给命令 + 复制，不给「一键更新」的假按钮。
+              d.canUpdate ? h(Btn, { sm: true, kind: 'primary', onClick: () => void copyUpdateCmd(d) }, '复制更新命令') : null)),
           h('div', { className: 'wb-dim wb-small' },
-            d.id === 'asr'
-              ? (d.ok ? '当前用的：' + (d.path || '') : (d.message || d.hint || ''))
+            d.id === 'storyboard'
+              ? (d.ok
+                ? '当前版本：' + (d.version || '未知') + (d.wanted ? '　本插件要求：' + d.wanted : '') + '。要更新就在装它的目录里跑下面那条命令，装完重启 DSH。'
+                : (d.hint || '没装 dsh-video-storyboard，看视频能力不可用。'))
               : d.ok
                 ? (d.path ? '当前用的：' + d.path : '已由环境变量指定。')
                 : d.hint),
+
+          // 装是装了，但不是这个插件要的那一代：版本对不上时看视频工具可能直接挂不上
+          d.id === 'storyboard' && d.ok && d.version && d.wanted && !satisfiesRange(d.version, d.wanted)
+            ? h('div', { className: 'wb-dim wb-small', style: { marginTop: 4, color: '#b45309' } },
+              '版本可能对不上（本插件要 ' + d.wanted + '，你现在 ' + d.version + '）。先按下面这条命令升到同一代，还有问题再说。')
+            : null,
 
           // 有但读不到：这不是「没装」，说清楚，否则用户会反复重装
           !d.ok && (d.code === 'EACCES' || d.code === 'EPERM')
@@ -2109,6 +2176,16 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
           d.needRestart
             ? h('div', { className: 'wb-dim wb-small', style: { marginTop: 4, color: '#b45309' } },
               '已经装好了，但要重启一次 DSH 才会真正用上（插件在启动时就把路径交给上游了）。')
+            : null,
+
+          // storyboard 的安装/更新命令：它装在哪个 profile 的 node_modules 里，
+          // 就得在那个 profile 目录下跑 pnpm add，否则装到别处等于没装。
+          d.id === 'storyboard'
+            ? h('div', { style: { marginTop: 8 } },
+              h('div', { className: 'wb-dim wb-small', style: { marginBottom: 4 } },
+                '在 DSH 的 profile 目录下执行（下面这条已经带了你当前这个）：'),
+              h('code', { style: { display: 'block', padding: 8, background: 'var(--wb-line, #f5f5f5)', borderRadius: 4, fontSize: 12, wordBreak: 'break-all' } },
+                storyboardCmd(d)))
             : null,
 
           manual[d.id] && d.canDownload
@@ -2151,7 +2228,12 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
       // 而是一整套「装哪档模型、起没起来、端口多少」。所以下面的依赖页里单独给它一张卡
       // （见 2190 行附近），向导那一步则只留一句指路 —— 向导里放 1.5G 的下载器
       // 会把「配完就能用」这一步拖成半小时。
-      const rows = [rowOf(deps.ffmpeg), rowOf(deps.ytdlp), job ? downloadCard() : null]
+      //
+      // dsh-video-storyboard 放最后一行：它不是「外部程序」（是 npm 包），
+      // 但用户眼里的问题完全一样 ——「看视频要的那件东西在不在、是不是旧版」。
+      // 单独一行而不是并进前两行，是因为它没有「下载」和「手动连接」两个动作，
+      // 更新要走包管理器，界面得说清楚命令，不然用户会去找下载按钮。
+      const rows = [rowOf(deps.ffmpeg), rowOf(deps.ytdlp), rowOf(deps.storyboard), job ? downloadCard() : null]
 
       if (bare) {
         return h('div', null,
@@ -2176,6 +2258,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
 
         rowOf(deps.ffmpeg),
         rowOf(deps.ytdlp),
+        rowOf(deps.storyboard),
         job ? downloadCard() : null,
 
         // 语音服务：不是「一个文件在不在」，是「服务起没起来、模型下没下」，
@@ -2633,7 +2716,8 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
         else toast(r?.message || '没切过来', 'err')
       }
       return h('div', { className: 'wb-page' },
-        h(Diagnose, { toast }),
+        // 「图片和文件发得出去吗」那张排查卡已经搬去「功能 → 本地文件」了：
+        // 它回答的是「发得出去吗」，属于设置那一页的事，不是日志。
         h(Card, {
           title: '插件日志', hint: '密钥都会被抹掉再落盘。',
           right: h('div', { className: 'wb-row' },
@@ -2653,9 +2737,11 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
     }
 
     // 排查卡片：出问题时点一下，直接给出「能不能正常发」和原因。
-    // 为什么放这儿：它和日志是同一件事（事后查原因），用户找不到第二个地方去找。
+    // 位置在「功能 → 本地文件」卡里面：它回答的是「文件发得出去吗」，
+    // 和那张卡管的是同一件事。放日志页等于让人先翻日志才找得到排查入口 ——
+    // 用户遇到「发不出去」，第一反应是去功能页看设置，不是去看日志。
     // 结果里所有 ID 都是脱敏的 —— 这份东西是要发给人看的，不是给自己看的。
-    function Diagnose({ toast }) {
+    function Diagnose({ toast, bare }) {
       const [r, setR] = useState(null)
       const [busy, setBusy] = useState(false)
       const run = async () => {
@@ -2676,21 +2762,36 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
         }
       }
       const levelTag = r ? (r.level === 'ok' ? 'ok' : r.level === 'warn' ? 'warn' : 'err') : ''
+      const actions = h('div', { className: 'wb-row' },
+        r ? h('span', { className: cx('wb-tag', levelTag) },
+          r.level === 'ok' ? '看着没问题' : r.level === 'warn' ? '有需要注意的' : '有问题') : null,
+        r ? h(Btn, { sm: true, kind: 'ghost', onClick: () => void copy() }, '复制报告') : null,
+        h(Btn, { sm: true, kind: r ? 'ghost' : 'primary', onClick: () => void run(), disabled: busy }, busy ? '检查中…' : r ? '再查一次' : '开始检查'))
+      const body = !r
+        ? h('p', { className: 'wb-hint' }, '发图发文件失败、或者只是想知道这台机器能不能发，点上面那个按钮。检查完会给出一份可以直接复制发出去的结论。')
+        : h('div', null,
+          h('div', { className: 'wb-logs', style: { maxHeight: 320 } },
+            (r.lines || []).map((l, i) => h('div', { key: i, className: 'wb-log' }, h('span', null, l)))),
+          h('p', { className: 'wb-hint' }, '上面的 ID 都做过脱敏。要是结论说「有问题」，把这段整份复制给维护者就够了。'))
+
+      // bare：嵌在别的卡片里时用（现在就是嵌在「功能 → 本地文件」里）。
+      // 外面已经有标题和说明，这里只出一条分隔线 + 这一块自己的小标题，
+      // 不再套一层 Card —— 卡套卡会多出一圈边框和留白，看着像两个不相干的东西。
+      if (bare) {
+        return h('div', { style: { borderTop: '1px solid var(--wb-line, #eee)', marginTop: 14, paddingTop: 12 } },
+          h('div', { className: 'wb-row', style: { justifyContent: 'space-between', alignItems: 'center' } },
+            h('div', null,
+              h('div', { style: { fontWeight: 600 } }, '排查：图片和文件发得出去吗'),
+              h('div', { className: 'wb-hint', style: { marginTop: 2 } }, '只读：只列会话、只查通讯录，不发送任何消息。')),
+            actions),
+          h('div', { style: { marginTop: 10 } }, body))
+      }
+
       return h(Card, {
         title: '排查：图片和文件发得出去吗',
         hint: '只读：只列会话、只查通讯录，不发送任何消息。',
-        right: h('div', { className: 'wb-row' },
-          r ? h('span', { className: cx('wb-tag', levelTag) },
-            r.level === 'ok' ? '看着没问题' : r.level === 'warn' ? '有需要注意的' : '有问题') : null,
-          r ? h(Btn, { sm: true, kind: 'ghost', onClick: () => void copy() }, '复制报告') : null,
-          h(Btn, { sm: true, kind: r ? 'ghost' : 'primary', onClick: () => void run(), disabled: busy }, busy ? '检查中…' : r ? '再查一次' : '开始检查')),
-      },
-        !r
-          ? h('p', { className: 'wb-hint' }, '发图发文件失败、或者只是想知道这台机器能不能发，点上面那个按钮。检查完会给出一份可以直接复制发出去的结论。')
-          : h('div', null,
-            h('div', { className: 'wb-logs', style: { maxHeight: 320 } },
-              (r.lines || []).map((l, i) => h('div', { key: i, className: 'wb-log' }, h('span', null, l)))),
-            h('p', { className: 'wb-hint' }, '上面的 ID 都做过脱敏。要是结论说「有问题」，把这段整份复制给维护者就够了。')))
+        right: actions,
+      }, body)
     }
 
     // ---------------- 向导 ----------------
@@ -2775,6 +2876,9 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
           step === 4 ? h('div', null,
             h('p', { className: 'wb-hint' }, 'MCP 是可选增强，共 8 个服务：消息、邮件、文档、待办、日程、会议、微盘、通讯录。配了「消息」能读群历史、发文件；想让机器人「先回一张图」，需要有「邮件」「文档」「微盘」里任意一个（图片得先传上去换成 media_id）。'),
             h('p', { className: 'wb-hint', style: { marginTop: 8 } }, '去哪配：面板「用户」页 → 管理员列表 → 找到主人 → 点「个人配置」→ 选服务标签 → 贴对应的 https://qyapi.weixin.qq.com/mcp/v2/bot/<服务>?apikey=<KEY> → 点「存」，再点「测一下」。只有主人配的才生效。'),
+            // 一周有效期这件事在向导里就得说 —— 用户配完当下是好的，
+            // 一周后突然不能用，那时候向导早看完了，回头不一定找得到解释。
+            h('p', { className: 'wb-hint', style: { marginTop: 8 } }, '注意：企微的 MCP 授权只管一周。到期后点「去企微授权」重新授权就行，地址和 apikey 都不用重填。'),
             h('div', { className: 'wb-row', style: { marginTop: 16 } },
               h(Btn, { kind: 'primary', onClick: () => void finish() }, '知道了，完成'),
               h(Btn, { kind: 'ghost', onClick: () => void finish() }, '先不配，直接完成'))) : null,
