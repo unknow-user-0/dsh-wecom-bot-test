@@ -99,8 +99,13 @@ export function buildTools(d) {
   }))
 
   // ── 主动推到别的会话 ─────────────────────────────────────
+  // ⚠ adminOnly 必须给：这条能往任意会话推消息，以前没标，social 档过滤器
+  //   （/file|disk|draw/ 与 t.adminOnly）都拦不住它 —— 群里任何一个人都能让
+  //   机器人替他往外发消息。除了挂载层过滤，execute 里再判一次身份：
+  //   挂载层是「这个档位默认给什么」，执行时判的是「这个人现在到底是不是管理员」。
   tools.push(defineTool({
     name: 'wecom_send',
+    adminOnly: true,
     description: [
       '帮人转告：主动往指定的人或群里发一条消息（不是回复当前这句）。',
       '典型用法：老大说「帮我转告张三，明天下午三点开会」，你就发给张三。',
@@ -114,7 +119,12 @@ export function buildTools(d) {
       text: str('内容（markdown）'),
     },
     required: ['to', 'text'],
-    execute: async ({ to, kind, text }) => {
+    execute: async ({ to, kind, text }, exec) => {
+      // 挂载层已经按档位过滤过一次，这里再按「此刻的身份」判一次：
+      // 管理员被降级后，旧会话里挂着的工具还能被调到（见 host.js 的挂载说明）。
+      const chat = chatOfSession?.(sessionIdOf(exec))
+      if (!chat || chat.unsupportedGroup) return { ok: false, message: notWecomYet(chat) }
+      if (!chat.isAdmin) return { ok: false, message: '只有管理员能让机器人主动发消息。' }
       try {
         await client.sendText(to, kind === 'group' ? 2 : 1, text)
         d.activity?.({ kind: 'out', chatId: to, text })
@@ -161,8 +171,16 @@ export function buildTools(d) {
       if (!mc) return { ok: false, message: '没配 MCP 的 msg 服务，用不了真人身份发送。' }
       try {
         // 单聊的 chat_id 有些企业要加密串，不是 userid。撞上「非法的 chat_id」才换算重试。
+        // text 必须是对象，不是字符串 —— 企微 msg 服务的 schema 是
+        // text: { $ref: TextContent, required: ['content'], content: maxLength 2048 }。
+        // 传字符串会在参数层就被拒（「'text' 类型不匹配，应为对象」），根本到不了企微接口，
+        // 看起来像权限问题，其实是形态问题。顺手按 2048 截断：超了也是 40058，不如自己先说清楚。
         const r = await withChatId(
-          (id) => mc.call('message_send', { chat_id: id, msg_type: 'text', text: String(text) }),
+          (id) => mc.call('message_send', {
+            chat_id: id,
+            msg_type: 'text',
+            text: { content: String(text).slice(0, 2048) },
+          }),
           { chatId: to, mcpFor, log: d.log, what: '以管理员身份发消息' },
         )
         d.activity?.({ kind: 'out', chatId: to, text: `[以管理员身份] ${text}` })
@@ -391,6 +409,32 @@ export function buildTools(d) {
   // 写操作（建/改/删/发）没有开关了：管理员本来就有权限。
   // 但「写之前先说一声」的措辞要留着 —— 删文档、发邮件这类动作，确认一次比事后道歉便宜。
   const WRITE_TOOL_RE = /(^|_)(create|add|update|modify|delete|remove|send|submit|finish|cancel|upload|rename|move|copy)(_|$)/i
+
+  // 把 MCP 工具的参数表翻成一行人话。
+  //
+  // 为什么非做不可：action=list 以前只回工具名 + 描述第一行，模型拿不到 inputSchema，
+  // 只能照着名字猜参数。media_upload 就是这样被猜成七八种形状，一路撞 40058。
+  // 40058 是「参数不对」，不是「接口坏了」—— 不告诉它怎么填，它就永远填不对。
+  //
+  // 只展开一层：企微这些工具的参数基本都是扁平的（type/file_name/base64_content），
+  // 深递归会把一行说明变成一屏，模型反而看不完。
+  function describeSchema(schema) {
+    const props = schema?.properties
+    if (!props || typeof props !== 'object') return []
+    const required = new Set(Array.isArray(schema.required) ? schema.required : [])
+    return Object.entries(props).map(([key, def]) => {
+      const type = def?.type || (def?.oneOf ? 'oneOf' : def?.anyOf ? 'anyOf' : 'any')
+      const mark = required.has(key) ? '（必填）' : ''
+      const desc = String(def?.description || '').split('\n')[0].slice(0, 60)
+      // 枚举值必须给出来 —— 猜 type 是 'image' 还是 'file' 这种事，猜错一次就是 40058。
+      const enums = Array.isArray(def?.enum) ? `，取值 ${def.enum.map((v) => JSON.stringify(v)).join(' / ')}` : ''
+      const nested = def?.type === 'object' && def?.properties
+        ? `，含 ${Object.keys(def.properties).join('/')}`
+        : ''
+      return `${key}:${type}${mark}${enums}${nested}${desc ? ` —— ${desc}` : ''}`
+    })
+  }
+
   tools.push(defineTool({
     name: 'wecom_mcp',
     // 以主人身份调企微原生能力（含写文档/发消息/微盘），绝不能给群成员。
@@ -429,12 +473,17 @@ export function buildTools(d) {
             name: t.name,
             desc: String(t.description || '').split('\n')[0].slice(0, 120),
             write: WRITE_TOOL_RE.test(t.name),
+            // 参数必须一起给出来。以前只列工具名和描述，模型只能猜参数 ——
+            // 于是 media_upload 被猜成七八种形状，一路 40058（参数层错误）。
+            // 工具名对、参数错，报错看起来像接口坏了，其实是没告诉它怎么填。
+            args: describeSchema(t.inputSchema),
           }))
           const writes = rows.filter((r) => r.write).length
           return {
             ok: true,
             message: `${service} 有 ${rows.length} 个工具（其中 ${writes} 个是写操作）：\n`
-              + rows.map((r) => `· ${r.name}${r.write ? '（写）' : ''} —— ${r.desc}`).join('\n'),
+              + rows.map((r) => `· ${r.name}${r.write ? '（写）' : ''} —— ${r.desc}`
+                + (r.args.length ? `\n    参数：${r.args.join('；')}` : '\n    参数：无')).join('\n'),
           }
         } catch (error) {
           return { ok: false, message: `列不出来：${error.message}` }

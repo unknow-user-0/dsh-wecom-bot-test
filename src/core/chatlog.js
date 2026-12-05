@@ -100,18 +100,34 @@ function persist() {
 
 /** 某一天的流水（含还没落盘的内存部分） */
 export function readDay(day) {
+  return readDayDetailed(day).lines
+}
+
+/**
+ * 连「读坏了多少行」一起报出来的版本。
+ *
+ * 为什么要这个：readDay 以前坏行是 `catch {}` 直接跳过的，读不出来等于「这天没有流水」，
+ * 提炼那边看到 `!fresh.length` 就把这一天的原料文件删了 —— 数据没了，日志里一个字没有。
+ * 调用方拿到 bad 就知道「这不是没内容，是读不出来」，该保留就保留。
+ * @returns {{ lines: object[], bad: number, error: string }}
+ */
+export function readDayDetailed(day) {
   const out = []
+  let bad = 0
+  let error = ''
   try {
     const f = fileOf(day)
     if (existsSync(f)) {
       for (const line of readFileSync(f, 'utf8').split('\n')) {
         if (!line.trim()) continue
-        try { out.push(JSON.parse(line)) } catch {}
+        try { out.push(JSON.parse(line)) } catch { bad += 1 }
       }
     }
-  } catch {}
+  } catch (e) {
+    error = e?.message || String(e)
+  }
   if (day === bufDay) out.push(...buf)
-  return out
+  return { lines: out, bad, error }
 }
 
 /** 有流水的所有日子，从旧到新 */

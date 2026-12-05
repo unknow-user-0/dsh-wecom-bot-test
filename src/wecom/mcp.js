@@ -12,7 +12,7 @@
 //   - 只能查最近 7 天，早于 7 天报 850016
 
 const PROTOCOL = '2024-11-05'
-const CLIENT_INFO = { name: 'dsh-wecom-bot', version: '0.2.4' }
+const CLIENT_INFO = { name: 'dsh-wecom-bot', version: '0.2.5' }
 
 /** 必须剥离的字段 */
 const STRIP_KEYS = new Set(['security_notice', 'extra_identity_context'])
@@ -149,13 +149,35 @@ function parseBody(text) {
   if (t.startsWith('{') || t.startsWith('[')) {
     try { return JSON.parse(t) } catch { return null }
   }
-  // SSE：多行 data: 拼接
-  const dataLines = t.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim())
-  if (dataLines.length === 0) {
+  // SSE：按事件切（空行分隔），每个事件的多行 data: 用 \n 连起来。
+  //
+  // ⚠ 以前是把全文所有 data: 行直接 ''.join —— 两处都错：
+  //   ① 一条响应里可能有多个事件（进度通知 + 最终结果），拼起来是
+  //      `{"jsonrpc":...}{"jsonrpc":...}` 必然解析失败，于是每次 MCP 调用都报「解析失败」；
+  //   ② 单个事件的多行 data: 按规范是换行拼接，直接相连会把两行 JSON 碎片粘死。
+  //   现在逐事件解析，优先挑带 result/error 的那条（那才是 JSON-RPC 的应答）。
+  const events = []
+  let cur = []
+  for (const line of t.split(/\r?\n/)) {
+    if (line === '') {
+      if (cur.length) { events.push(cur); cur = [] }
+      continue
+    }
+    if (line.startsWith(':')) continue
+    if (line.startsWith('data:')) cur.push(line.slice(5).replace(/^ /, ''))
+  }
+  if (cur.length) events.push(cur)
+  if (!events.length) {
     try { return JSON.parse(t) } catch { return null }
   }
-  const joined = dataLines.join('')
-  try { return JSON.parse(joined) } catch { return null }
+  const parsed = []
+  for (const lines of events) {
+    const joined = lines.join('\n')
+    try { parsed.push(JSON.parse(joined)) } catch { /* 这条事件不是 JSON（心跳注释之类），跳过 */ }
+  }
+  if (!parsed.length) return null
+  const answer = parsed.find((p) => p && (p.result !== undefined || p.error !== undefined))
+  return answer || parsed[parsed.length - 1]
 }
 
 /** 从 MCP 响应里掏出真正的数据（套娃三层） */
@@ -229,22 +251,28 @@ export function createMcpClient(url, { log = () => {}, timeoutMs = 30_000 } = {}
     if (signal) signal.addEventListener('abort', onAbort, { once: true })
 
     let res
+    let text
     try {
       res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: ctrl.signal })
+      const sid = res.headers.get('mcp-session-id')
+      if (sid) sessionId = sid
+      // ⚠ 读 body 也必须在超时 / abort 的保护之下。
+      //   以前 try 到「拿到响应头」就结束，finally 里已经 clearTimeout 并且把
+      //   abort 监听摘了 —— 服务端发完响应头就不动（半开连接、被中间设备吞掉尾部）
+      //   时这里会永远挂着：没有超时、signal 也再来不了，整条会话就这么卡死。
+      text = await res.text()
     } catch (error) {
-      clearTimeout(timer)
-      throw new McpError(`连不上 MCP 服务：${error.message}`, 'network')
+      if (error instanceof McpError) throw error
+      const reason = ctrl.signal.aborted ? '超时' : '网络错误'
+      throw new McpError(`连不上 MCP 服务（${reason}）：${error.message}`, 'network')
     } finally {
       clearTimeout(timer)
       if (signal) signal.removeEventListener('abort', onAbort)
     }
 
-    const sid = res.headers.get('mcp-session-id')
-    if (sid) sessionId = sid
-
-    const text = await res.text()
+    // 读回来了才可能抛解析错误，那说明服务端确实答了 —— 单独区分一下
     if (!res.ok) {
-      throw new McpError(`MCP HTTP ${res.status}：${text.slice(0, 300)}`, `http_${res.status}`)
+      throw new McpError(`MCP HTTP ${res.status}：${String(text).slice(0, 300)}`, `http_${res.status}`)
     }
     const parsed = parseBody(text)
     if (!parsed) throw new McpError('MCP 返回体解析失败', 'parse')
@@ -288,7 +316,13 @@ export function validateMcpUrl(url, expectService) {
   let u
   try { u = new URL(s) } catch { return { ok: false, message: '不是合法 URL' } }
   if (u.protocol !== 'https:') return { ok: false, message: '必须是 https' }
-  if (!u.hostname.endsWith('qyapi.weixin.qq.com')) return { ok: false, message: '域名应该是 qyapi.weixin.qq.com' }
+  // ⚠ 必须整段相等或用「.」开头比对：endsWith('qyapi.weixin.qq.com') 会让
+  //   evilqyapi.weixin.qq.com 这种域名过关 —— 那是个能被任意注册的二级域，
+  //   等于把「往哪台服务器发消息」交给了别人的 DNS。
+  const host = u.hostname.toLowerCase()
+  if (host !== 'qyapi.weixin.qq.com' && !host.endsWith('.qyapi.weixin.qq.com')) {
+    return { ok: false, message: '域名应该是 qyapi.weixin.qq.com' }
+  }
   const m = /\/mcp\/v\d+\/bot\/([a-z]+)/.exec(u.pathname)
   if (!m) return { ok: false, message: '路径里找不到 /mcp/vX/bot/<service>' }
   if (expectService && m[1] !== expectService) {

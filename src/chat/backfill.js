@@ -200,9 +200,22 @@ export function createBackfill({ log, mcpFor, appendOnly, getConfig }) {
     const chunks = batches(lines)
     const head = opts.reason ? `【${opts.reason}】` : '【这里在你上次看到之后又聊了这些】'
     let added = 0
+    // ⚠ 写失败就不能推水位：以前 appendOnly 的返回值被丢掉，接着 markSeen + touch(Date.now())，
+    //   结果是「这批历史没写进上下文，但水位已经过去了」—— 永久丢失，而且日志里只有 debug。
+    //   现在只要有一批写不进去就立刻返回，水位保持原样，下次被 @ 时还会重试。
     for (let i = 0; i < chunks.length; i += 1) {
       const more = i < chunks.length - 1 ? `\n（更早的还有 ${chunks.length - 1 - i} 批，后台继续补）` : ''
-      await appendOnly(sessionId, `${head}\n${chunks[i].join('\n')}${more}`, 'wecom-history')
+      const written = await appendOnly(sessionId, `${head}\n${chunks[i].join('\n')}${more}`, 'wecom-history')
+      if (!written) {
+        log.warn(`补历史写不进去（${chat.kind} ${chat.chatId}，第 ${i + 1}/${chunks.length} 批），水位不动，下次重试`)
+        return {
+          ok: false,
+          added,
+          batches: chunks.length,
+          truncated,
+          message: '补历史的时候写不进会话，这次先算了，下次被叫再补。',
+        }
+      }
       added += chunks[i].length
     }
     for (const it of fresh) markSeen(key, it.msgid || it.msg_id || it.id)

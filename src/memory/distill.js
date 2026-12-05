@@ -316,6 +316,12 @@ export async function distillLines({ dsh, target, lines, botName = '', log, addS
     }
     total.chats += 1
   }
-  if (firstError) throw firstError
+  if (firstError) {
+    // ⚠ 部分失败时把「已经提炼进去多少」挂到错误上。
+    //   上层靠这个告诉用户「这天是先留着的、不是完全没动」，也解释了下轮重跑
+    //   为什么不会堆重复（store 有去重）。以前这里只抛一个错误，看着像整批都没做。
+    firstError.partial = { ...total }
+    throw firstError
+  }
   return total
 }

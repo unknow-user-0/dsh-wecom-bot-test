@@ -55,10 +55,19 @@ export function stripPkcs7Strict(plain) {
  * @param {Buffer|Uint8Array} blob 下载到的原始字节
  * @param {string} aeskey
  * @param {(buf: Buffer) => boolean} validate 明文校验（图片用魔数，文件用 () => true）
- * @param {boolean} allowPlain 是否允许明文兜底（图片可以；文件只在没 aeskey 时）
+ * @param {boolean} allowPlain 是否允许明文兜底
+ *
+ * ⚠ 有 aeskey 时明文兜底必须是「结构性不可能」级别的稀有条件：
+ *   CBC 密文长度一定是 16 的倍数。所以「给了 aeskey、下载到的字节长度却不是
+ *   16 的倍数」才说明服务端压根没加密 —— 只有这时才认明文。
+ *   以前 allowPlain 默认 true，等于「解不开就当明文试试」，一张校验很弱的
+ *   文件（validate 恒真）会把半截密文当正文吃进去。
  */
-export function mediaDecrypt(blob, aeskey, validate = looksLikeImage, allowPlain = true) {
+export function mediaDecrypt(blob, aeskey, validate = looksLikeImage, allowPlain) {
   const raw = Buffer.from(blob)
+  const keyed = String(aeskey || '') !== ''
+  // 没给 aeskey → 只能是明文；给了 aeskey → 只有长度不可能是密文时才当明文
+  const plainOk = allowPlain === undefined ? (!keyed || raw.length % 16 !== 0) : Boolean(allowPlain)
   const sources = [raw]
   // 有的下载结果是 base64 文本而非二进制密文，一并当候选
   const text = raw.toString('utf8').trim()
@@ -78,7 +87,7 @@ export function mediaDecrypt(blob, aeskey, validate = looksLikeImage, allowPlain
         if (plain !== undefined && validate(plain)) return plain
       } catch {}
     }
-    if (allowPlain && validate(source)) return source
+    if (plainOk && validate(source)) return source
   }
   return undefined
 }
@@ -256,8 +265,35 @@ export async function toKernelImage(buffer, mimeType, requireFn) {
   }
 }
 
-/** 引擎单图预算 2 MiB，手机直出照片动辄十几 MB，不压就会被整张丢掉 */
-const IMAGE_FIT_TARGET = 1_400_000
+/**
+ * MCP 单次请求的参数总长上限：1048576 字节（1 MiB）。
+ *
+ * 这是真机二分出来的硬边界，不是猜的：base64 正好 1048576 字节时
+ * 报 `errcode 40058 arguments exceed max length 1048576`，1047212 字节则成功。
+ * 换算回原文件 —— 785408 字节能过，786432 字节就撞墙。
+ *
+ * ⚠ 以前这里写的是 1_400_000（1.4 MB）「引擎单图预算」，那个数字本身
+ * 就大于这堵墙：图片辛辛苦苦压到「预算内」，base64 一膨胀（×4/3）还是超，
+ * 照样 40058。也就是说大图那条路一直是断的，只是没人把两个数字摆在一起看过。
+ */
+export const MCP_ARG_MAX_BYTES = 1_048_576
+
+/**
+ * 一次 media_upload 真正能带上去的原文件大小。
+ *
+ * 原文件 → base64 是 ceil(n/3)*4，再加上 file_name / type / JSON 外壳约一百字节。
+ * 取 768000（base64 = 1024000）给外壳留 24 KB 余量 —— 实测 785408 是极限，
+ * 但贴着极限走没有任何好处，差 17 KB 换一个不会被 40058 打断的通道很划算。
+ */
+export const MCP_UPLOAD_MAX_BYTES = 768_000
+
+/**
+ * 图片压缩预算 = MCP 能带上去的上限。
+ *
+ * 压缩的意义就是把图弄进这个数以内；压完还超这个数，等于白压 ——
+ * 上传那一步会直接 40058，用户看到的是「发了但对面没收到」。
+ */
+const IMAGE_FIT_TARGET = MCP_UPLOAD_MAX_BYTES
 /**
  * 动图压缩的总时间预算。
  * 用户选了张表情包，面板上转几十秒他只会以为程序卡死了。
@@ -508,9 +544,15 @@ function pickFrames(pages, step) {
 export async function fitImageToBudget(buffer, mimeType, requireFn, opts = {}) {
   if (buffer.length <= IMAGE_FIT_TARGET) return { data: buffer, mimeType }
   const sharp = getSharp(requireFn)
-  // 没装 sharp 就没法压。这不算「压不动」——是我们缺工具，
-  // 不该拿这个当理由拒绝发送（用户那张图本身可能企微是收得下的）。
-  if (!sharp) return { data: buffer, mimeType }
+  // 没装 sharp 就没法压。
+  //
+  // 但「压不了」不等于「这张图能发出去」：能传的上限就是 IMAGE_FIT_TARGET（768 KB），
+  // 一张 3 MB 的图不压也进不去。以前这里原样返回、不带 overBudget，调用方以为
+  // 一切正常，于是「明明发不出去却一直显示没问题」—— 用户只看到对面没收到。
+  // 这里如实标 overBudget + 原因，让调用方说清「缺 sharp」而不是「压到极限还超」。
+  if (!sharp) {
+    return { data: buffer, mimeType, overBudget: true, reason: 'no-sharp' }
+  }
 
   // 动图单独走一条路：GIF 是有损缩放的，直接按静态图处理会把动画压没。
   // 以前所有格式一律输出 jpeg，等于「GIF 一旦超预算就变静图」，
@@ -523,9 +565,12 @@ export async function fitImageToBudget(buffer, mimeType, requireFn, opts = {}) {
     return { data: buffer, mimeType, overBudget: true }
   }
 
+  // 预算从 1.4 MB 降到 768 KB 之后，原来那五档（2048…800）不够用了 ——
+  // 手机直出的十几 MB 照片缩到 800 宽、质量 72 往往还在 1 MB 上下，
+  // 全都落空就变成「压不动」，而它其实再缩两档就进得去。往下补三档。
   const plans = []
-  for (const width of [2048, 1600, 1280, 1024, 800]) {
-    for (const quality of [82, 72]) plans.push({ width, quality })
+  for (const width of [2048, 1600, 1280, 1024, 800, 640, 512, 400]) {
+    for (const quality of [82, 72, 62]) plans.push({ width, quality })
   }
   for (const plan of plans) {
     try {
@@ -623,10 +668,12 @@ export async function describeImage(buffer, mimeType, requireFn, opts = {}) {
   })
 
   if (!base.sendable) {
-    // 缩边到 40%、抽帧抽到 1/8 还是超标 —— 这张图就是发不出去。
+    // 缩到 400 宽、质量 62 还是超标 —— 这张图就是发不出去。
     // 明确说「不会发」，别写成「可能被拒」：说了「可能」用户就会去试，
     // 试完对面什么都没收到，他还以为是自己网不好。
-    base.note = `这张图压到极限还有 ${(base.finalBytes / 1048576).toFixed(1)} MB，超过企微上限，`
+    // 单位换成 KB：这堵墙只有 768 KB，写成「0.7 MB」反而看不出到底卡在哪。
+    base.note = `这张图压到极限还有 ${Math.round(base.finalBytes / 1024)} KB，`
+      + `超过一次能传的上限 ${Math.round(MCP_UPLOAD_MAX_BYTES / 1024)} KB，`
       + '预回复时不会发这张图（文字照发）。换一张小点的，或者把它缩小后再传。'
   } else if (pages > 1 && fPages > 1) {
     base.note = base.dropped

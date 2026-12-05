@@ -65,9 +65,12 @@ export function titleFor(chat, cfg) {
   return owner ? `企业微信 · ${name}（管理员）` : `企业微信 · ${name}私聊`
 }
 
-export function createHub({ ctx, log, getConfig }) {
+export function createHub({ ctx, log, getConfig, onRetire }) {
   const dsh = ctx
   let controllerCached = null
+  // 正在建/正在恢复的会话：key → Promise<{agent,sessionId,level}>
+  // 没有这张表时，同一会话的两条消息并发到达会建出两个 DSH 会话。
+  const creating = new Map()
   mapWarn = (text) => log.warn(text)
 
   function controller() {
@@ -177,10 +180,26 @@ export function createHub({ ctx, log, getConfig }) {
 
   /** 拿到这个企微会话对应的活 agent（没有就建，档位变了就换新会话） */
   async function agentFor(chat) {
+    const key = sessionKeyOf('wecom', chat.kind, chat.chatId)
+    // 同一个会话同时来两条消息时，两次都可能走到「没有会话 → 建一个」，
+    // 于是建出两个会话、映射被后写的那个覆盖，先建的那个成了孤儿：
+    // 它的内容永远发不出去，但它又占着 memory 里那批工具。
+    // 用一个在建表把并发压成一次 —— 后来的等同一个 promise。
+    const running = creating.get(key)
+    if (running) return running
+    const task = openAgentFor(chat, key)
+    creating.set(key, task)
+    try {
+      return await task
+    } finally {
+      creating.delete(key)
+    }
+  }
+
+  async function openAgentFor(chat, key) {
     const cfg = getConfig()
     const level = levelFor(cfg, chat)
     const preset = presetFor(level, cfg)
-    const key = sessionKeyOf('wecom', chat.kind, chat.chatId)
     const map = loadMap()
     const entry = map.chats[key]
     let sid = entry && entry.preset === preset && entry.level === level ? entry.sessionId : ''
@@ -202,8 +221,27 @@ export function createHub({ ctx, log, getConfig }) {
     }
 
     if (!sid) {
+      // 档位变了（被加/被踢出管理员、主人换人）要换新会话 —— preset 是会话级属性。
+      // 旧会话必须同时「退役」：归档 + 通知宿主摘掉它上面挂的工具。
+      // 不退役的话，旧会话还留在侧栏里，它上面挂的是**上一档**的工具 ——
+      // 一个被降级的人重新打开那个会话，就还拿着管理员才有的能力。
+      const stale = entry && entry.sessionId
       sid = await createSession(chat, level, cfg)
       agent = await resolveAgent(sid)
+      if (stale) {
+        try { onRetire?.(stale) } catch (error) { log.debug(`退役旧会话时出错：${error.message}`) }
+        const reg = dsh.workspaceRegistry || dsh.get?.('workspaceRegistry')
+        // stopActivity：旧会话可能正跑着一轮，直接归档会因「会话活跃」被拒
+        try {
+          if (reg && typeof reg.archiveSession === 'function') {
+            await reg.archiveSession(stale, { stopActivity: true })
+            log.info(`权限档位变了，已归档旧会话 ${stale.slice(-8)}（它的工具也一起摘掉了）`)
+          }
+        } catch (error) {
+          // 归档失败不影响主流程，但要留痕：旧会话还在侧栏，工具已摘
+          log.warn(`旧会话 ${stale.slice(-8)} 归档失败（${error.message}），它的工具已摘，建议手动归档`)
+        }
+      }
     }
     return { agent, sessionId: sid, level }
   }

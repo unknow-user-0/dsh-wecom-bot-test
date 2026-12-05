@@ -30,7 +30,7 @@ import { randomUUID } from 'node:crypto'
 import { createHash } from 'node:crypto'
 import { join, basename } from 'node:path'
 import {
-  existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, rmSync,
+  existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, rmSync, copyFileSync,
 } from 'node:fs'
 import { DATA_DIR } from '../core/config.js'
 
@@ -83,13 +83,45 @@ function emptyShard(key = '') {
 }
 
 function readJson(file, dflt) {
+  if (!existsSync(file)) return dflt
+  let text
   try {
-    if (existsSync(file)) {
-      const d = JSON.parse(readFileSync(file, 'utf8'))
-      if (d && Array.isArray(d.items)) return d
-    }
+    text = readFileSync(file, 'utf8')
+  } catch (error) {
+    // 读不了（权限/占用）不算损坏，照旧当空的，但要留痕 —— 之后写入会覆盖它
+    noteCorrupt(file, `读不出来：${error.message}`, '')
+    return dflt
+  }
+  try {
+    const d = JSON.parse(text)
+    if (d && Array.isArray(d.items)) return d
   } catch {}
+  // ⚠ 解析失败绝不能静默当空：那样下一次写入就整份覆盖成空，记忆永久消失，
+  //   而且没有任何痕迹。这里先把坏文件原样改名备份（内容一个字节都不动），
+  //   再返回空分片继续跑 —— 数据还在磁盘上，可以人工捞。
+  noteCorrupt(file, 'JSON 解析失败', backupCorrupt(file))
   return dflt
+}
+
+/** 坏文件登记簿：给面板/日志一个「确实出过事」的证据，而不是静默吞掉 */
+const corruptions = []
+function noteCorrupt(file, why, backup) {
+  corruptions.push({ file, why, backup, at: Date.now() })
+  if (corruptions.length > 20) corruptions.shift()
+}
+/** 取走并清空损坏记录（host.js 启动后调一次打进日志） */
+export function takeCorruptions() {
+  return corruptions.splice(0, corruptions.length)
+}
+
+function backupCorrupt(file) {
+  const bak = `${file}.corrupt-${Date.now()}`
+  try {
+    renameSync(file, bak)
+    return bak
+  } catch {
+    return ''
+  }
 }
 
 function loadShard(file) {
@@ -106,12 +138,16 @@ function loadShard(file) {
 function loadIndex() {
   if (index) return index
   index = { ids: {}, byPart: {} }
-  try {
-    if (existsSync(INDEX)) {
+  if (existsSync(INDEX)) {
+    try {
       const d = JSON.parse(readFileSync(INDEX, 'utf8'))
       if (d && d.ids && typeof d.ids === 'object') index = d
+      else throw new Error('结构不对')
+    } catch (error) {
+      // 索引是可重建的（findById 会全扫兜底），但坏了也得留痕，不能悄悄当空
+      noteCorrupt(INDEX, `索引坏了（已备份，条目靠全扫兜底）：${error.message}`, backupCorrupt(INDEX))
     }
-  } catch {}
+  }
   if (!index.byPart || typeof index.byPart !== 'object') index.byPart = {}
   return index
 }
@@ -124,6 +160,11 @@ function writeFileSafe(file, data) {
   ensureDir(join(file, '..'))
   const tmp = file + '.tmp'
   writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8')
+  // 覆盖之前先把上一份好的留成 .bak（只留一代）：JSON 坏掉的原因多半是
+  // 半截写入或磁盘满，这时候 .bak 就是唯一能捞回来的版本。
+  if (existsSync(file)) {
+    try { copyFileSync(file, file + '.bak') } catch {}
+  }
   renameSync(tmp, file)
 }
 
@@ -149,8 +190,11 @@ function saveShard(file) {
 /** 把老的单文件拆成分片。只跑一次，跑完删掉老文件。 */
 function migrateLegacy() {
   if (!existsSync(LEGACY)) return
+  // ⚠ 这里原来读不出就 rmSync —— 老文件一旦损坏就是「拆不了，顺手删了」，
+  //   等于把唯一的一份旧记忆永久抹掉。readJson 已经把坏文件改名备份了，
+  //   这里什么都不用做（尤其不能删）。
   const old = readJson(LEGACY, null)
-  if (!old) { try { rmSync(LEGACY) } catch {} ; return }
+  if (!old) return
   for (const it of old.items || []) {
     const file = shardPathOf(it)
     const d = loadShard(file)
@@ -289,7 +333,10 @@ export function add(o) {
   }
 
   d.items.push(item)
-  if (d.items.length > SHARD_MAX) archiveStale(d)
+  if (d.items.length > SHARD_MAX) {
+    archiveStale(d)
+    dropArchivedOverflow(d)
+  }
   saveShard(file)
   // 场景记忆要记住「当时在场的人」，跨会话回收靠它判断「这话是不是当着他的面说的」。
   // 只写场景（群/私聊），人的文件里不需要 —— 它本来就是关于那个人的。
@@ -301,13 +348,43 @@ export function add(o) {
 function archiveStale(d) {
   const now = Date.now()
   const alive_ = d.items.filter((m) => !m.archivedAt && !m.invalidAt)
+  // ⚠ 水位必须按「还活着的条数」算，不能按 d.items.length。
+  //   归档只打标记、不删条目，所以 d.items 只增不减；用总条数减 SHARD_TRIM 得到的
+  //   surplus 会恒等于「总条数 - 2700」并且越来越大 —— 一旦某片累计过 3000 条，
+  //   每次 add 都会把当时所有活记忆（含刚写进去那条）一起打上 archivedAt，
+  //   而 alive() 对 archivedAt 直接返回 false，于是召回永久为空，且没有取消归档的入口。
+  const surplus = Math.max(0, alive_.length - SHARD_TRIM)
+  if (surplus <= 0) return 0
   alive_.sort((a, b) => {
     const sa = (a.importance || 0.5) * freshness(a, now) * (1 + Math.min(a.hits || 0, 10) * 0.1)
     const sb = (b.importance || 0.5) * freshness(b, now) * (1 + Math.min(b.hits || 0, 10) * 0.1)
     return sa - sb
   })
-  const surplus = Math.max(0, d.items.length - SHARD_TRIM)
-  for (let i = 0; i < surplus && i < alive_.length; i += 1) alive_[i].archivedAt = now
+  const n = Math.min(surplus, alive_.length)
+  for (let i = 0; i < n; i += 1) alive_[i].archivedAt = now
+  return n
+}
+
+/**
+ * 归档条目在文件里只占地方、永远召回不到（没有取消归档的入口），
+ * 所以攒到一定量就真的扔掉，否则分片文件会无限长。
+ * 只丢「已归档 + 不是关系/偏好」的 —— 关系、称呼、禁忌这类归档了也留着，
+ * 删掉等于忘了这个人是谁，比占空间严重得多。
+ */
+function dropArchivedOverflow(d) {
+  if (d.items.length <= SHARD_MAX * 2) return 0
+  const keep = []
+  const spare = []
+  for (const m of d.items) {
+    if (!m.archivedAt || m.type === 'relation' || m.type === 'preference') keep.push(m)
+    else spare.push(m)
+  }
+  // 归档的先按归档时间从旧到新扔
+  spare.sort((a, b) => (a.archivedAt || 0) - (b.archivedAt || 0))
+  const budget = Math.max(0, SHARD_MAX * 2 - keep.length)
+  const drop = Math.max(0, spare.length - budget)
+  d.items = keep.concat(spare.slice(drop))
+  return drop
 }
 
 // ---------- 查找 ----------

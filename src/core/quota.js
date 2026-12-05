@@ -37,6 +37,26 @@ function save(d) {
 
 const state = load()
 
+/**
+ * 拿「今天的」那份额度计数。
+ *
+ * 为什么要这个：`state` 是模块级、只在加载时 load() 一次，插件常驻几周都不重载。
+ * 以前跨过零点之后 state.day 还是昨天、计数也还是昨天累计的 —— 用户第二天早上
+ * 一说话就是「我今天有点累啦，明天再来找我吧」，而且永远恢复不了（除非重启插件）。
+ * 每次读写前过一遍这里，跨天就地清零。
+ */
+function fresh() {
+  const d = today()
+  if (state.day !== d) {
+    state.day = d
+    state.global = 0
+    state.chats = {}
+    state.minutes = {}
+    save(state)
+  }
+  return state
+}
+
 /** 粗估 token：中文按 1 字 ≈ 1 token，英文按 4 字符 ≈ 1 token，取中位 */
 export function estimateTokens(text) {
   const s = String(text || '')
@@ -53,6 +73,7 @@ export function estimateTokens(text) {
  * @param {number} tokens 实际或估算的 token 数
  */
 export function addUsage(chatKey, tokens) {
+  fresh()
   const n = Math.max(0, Math.round(Number(tokens) || 0))
   if (!n) return
   state.global = (state.global || 0) + n
@@ -62,13 +83,16 @@ export function addUsage(chatKey, tokens) {
 
 /** 每分钟条数（防刷屏） */
 export function tickMinute(chatKey) {
+  fresh()
   const m = new Date().toISOString().slice(0, 16)
   if (!state.minutes[m]) state.minutes[m] = {}
   state.minutes[m][chatKey] = (state.minutes[m][chatKey] || 0) + 1
-  // 清掉两分钟前的
-  for (const k of Object.keys(state.minutes)) if (k < m.slice(0, 14) + '00' || k !== m) {
-    const diff = (new Date(m + ':00').getTime() - new Date(k + ':00').getTime()) / 60000
-    if (diff > 2) delete state.minutes[k]
+  // 清掉两分钟前的（原来的条件写成了 `k < ... || k !== m`，那等于「永远成立」，
+  // 只是靠里面那句 diff > 2 兜住了；现在直接按时间差判断，一眼看得懂）
+  const nowMs = new Date(`${m}:00`).getTime()
+  for (const k of Object.keys(state.minutes)) {
+    const at = new Date(`${k}:00`).getTime()
+    if (!Number.isFinite(at) || nowMs - at > 2 * 60_000) delete state.minutes[k]
   }
   save(state)
   return state.minutes[m][chatKey]
@@ -79,6 +103,7 @@ export function tickMinute(chatKey) {
  * @returns {{ok:boolean, scope?:'global'|'chat'|'burst', used?:number, limit?:number, text?:string}}
  */
 export function checkQuota(cfg, chatKey, isAdmin) {
+  fresh()
   if (!cfg.quota.enabled) return { ok: true }
   if (isAdmin && cfg.quota.adminsUnlimited) return { ok: true }
 
@@ -102,6 +127,7 @@ export function checkQuota(cfg, chatKey, isAdmin) {
 }
 
 export function usageSnapshot() {
+  fresh()
   return {
     day: state.day,
     global: state.global || 0,

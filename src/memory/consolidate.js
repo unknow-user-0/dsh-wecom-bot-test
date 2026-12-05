@@ -99,14 +99,33 @@ export function createConsolidator({ dsh, getConfig, log }) {
         .filter((d) => o.includeToday || d !== today)
       for (const day of list) {
         if (o.signal && o.signal.aborted) break
-        const all = chatlog.readDay(day)
-        const done = day === today ? 0 : (state.processed[day] || 0)
-        // 同一段流水不重复提炼：上次处理到第几行，这次只喂后面的
-        const fresh = day === today ? all : all.slice(done)
+        const read = chatlog.readDayDetailed(day)
+        const all = read.lines
+        if (read.error) {
+          // 读都读不出来，绝不是「这天没内容」—— 保留原料，下轮再试，别删。
+          log.warn?.(`读不了 ${day} 的流水：${read.error}（先保留，下轮再试）`)
+          continue
+        }
+        if (read.bad > 0) {
+          // 坏行说明文件已经写过一半了。这时候按「读到几条算几条」去提炼、
+          // 然后删掉整天，会把好行也一起带走 —— 保留文件，只警告。
+          log.warn?.(`${day} 的流水有 ${read.bad} 行读不出来（文件可能写坏了），先不删，请人工看一眼`)
+          continue
+        }
+        // 同一段流水不重复提炼：上次处理到第几行，这次只喂后面的。
+        // ⚠ 今天也走这个水位：以前 `day === today ? 0 : processed[day]` 会把今天的
+        //   全部行重新喂一遍 —— 灵活模式一天触发好几次，同一段对话被反复提炼，
+        //   记忆里堆重复条目、token 白烧。流水是只追加的，切片水位对今天同样成立。
+        const done = state.processed[day] || 0
+        const fresh = all.slice(done)
         if (!fresh.length) {
-          if (day !== today) chatlog.dropDay(day)
-          delete state.processed[day]
-          saveState(state)
+          if (day !== today) {
+            chatlog.dropDay(day)
+            delete state.processed[day]
+            saveState(state)
+          }
+          // ⚠ 今天的空跑绝不能删水位：删了等于下一次有新消息时从第 1 行重来，
+          //   前面刚省下的重复提炼全白省了（P2-18 就是这么被抵消掉的）。
           continue
         }
         attempted = true
@@ -148,9 +167,12 @@ export function createConsolidator({ dsh, getConfig, log }) {
     } catch (error) {
       lastError = error.message
       const state2 = loadState()
-      state2.last = { at: startedAt, error: error.message, days, ...total }
+      // 部分分段成功时把「已经提进去多少」一起记下来：用户看到的是
+      // 「这天先留着、下轮补」，而不是「什么都没做成」。
+      const part = error?.partial || {}
+      state2.last = { at: startedAt, error: error.message, days, ...total, ...(part.added !== undefined ? part : {}) }
       saveState(state2)
-      log.warn(`整理记忆失败：${error.message}`)
+      log.warn(`整理记忆失败：${error.message}${part.added ? `（这一轮已经写进 ${part.added} 条，剩下下轮重试）` : ''}`)
       // 原料和 processed 水位都没动（异常发生在 dropDay 之前），下一轮会重试
       return { ok: false, attempted, message: error.message }
     } finally {

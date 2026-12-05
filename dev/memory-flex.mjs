@@ -2,7 +2,7 @@
 //
 // 用假时钟推进时间（真等 5 分钟不现实）。注意 consolidate.js 里读时间都是 Date.now()，
 // 全局替换它即可；dayKey() 用的是 new Date()，保持真实时间，所以种子流水落在今天。
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -36,6 +36,22 @@ function seedDay(day, n = 6) {
     }))
   }
   writeFileSync(join(DIR, `${day}.jsonl`), rows.join('\n') + '\n', 'utf8')
+}
+
+// 往今天的流水后面追加几句（模拟「又聊了新内容」）。
+// 为什么必须真写流水：水位是按行数记的，只 noteActivity() 而不产生新行，
+// 提炼那边看到的就是「没有新内容」—— 那是另一条正确的行为，测不出这一条。
+let said = 0
+function say(day, n = 1) {
+  const rows = []
+  for (let i = 0; i < n; i += 1) {
+    said += 1
+    rows.push(JSON.stringify({
+      at: nowMs, chatId: 'u-flex', kind: 'dm', chatName: '', userId: 'u-flex',
+      name: '小张', who: 'user', text: `后来又说了第${said}句`,
+    }))
+  }
+  appendFileSync(join(DIR, `${day}.jsonl`), rows.join('\n') + '\n', 'utf8')
 }
 
 // 假模型：记调用次数；它「提炼成功」返回空
@@ -88,6 +104,9 @@ async function main() {
   console.log('\n③ 整理过一次就清水位：时间再过也不重复跑（欠费也不烧钱）')
   {
     const c = createConsolidator({ dsh, getConfig: makeCfg(), log })
+    // 前面的用例已经把这批流水提炼过了，水位也落盘了 —— 先清掉，
+    // 让这一组从「有一段没提炼过的流水」开始，否则测的是「没新内容」而不是「清水位」。
+    c.clearState()
     calls = 0
     c.noteActivity()
     nowMs += 301_000
@@ -101,11 +120,13 @@ async function main() {
   console.log('\n④ 有新消息才重新计时；但离上次整理太近（小于最小间隔）→ 不跑')
   {
     const c = createConsolidator({ dsh, getConfig: makeCfg(), log })
+    c.clearState()
     calls = 0
     c.noteActivity()
     nowMs += 301_000
     await c.tick()               // 触发第 1 次，记 lastFlexTriggeredAt
     c.noteActivity()             // 新消息
+    say(chatlog.dayKey(), 4)     // 而且真的多了几句（低于 MIN_LINES=3 的一句不会调模型，那是另一条行为）
     nowMs += 301_000             // 静默够，但距上次只有 301s < 600s
     await c.tick()
     ok('小于最小间隔不跑', calls === 1, `调了 ${calls} 次`)
@@ -126,6 +147,9 @@ async function main() {
       log,
     })
     calls = 0
+    // 前几组已经把今天的流水提炼过、水位也落盘了；定时模式也走同一个水位，
+    // 不清掉就会「没有新内容可整理」而一次模型都不调 —— 那是另一条正确行为。
+    c.clearState()
     c.noteActivity()
     nowMs += 3_600_000
     await c.tick()   // 走定时分支；00:00 已到（mins>=0），会跑一次

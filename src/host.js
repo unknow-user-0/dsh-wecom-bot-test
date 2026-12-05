@@ -9,7 +9,7 @@
 //
 // ⚠ 安全默认：总开关关。不手动打开，一句都不会真的发到企微。
 
-import { readFileSync, existsSync, mkdirSync, writeFileSync, rmSync, statSync } from 'node:fs'
+import { readFileSync, existsSync, mkdirSync, writeFileSync, rmSync, statSync, unlinkSync, readdirSync } from 'node:fs'
 import { join, dirname, basename, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash, randomUUID } from 'node:crypto'
@@ -95,6 +95,16 @@ export function apply(ctx) {
     return saved
   }
   const secrets = createVault(ctx, log)
+  // 档案模块没有 logger 依赖，这里注入一份，索引被剪之类的事才看得见
+  archive.setLog(logger.child('archive'))
+
+  // 记忆文件坏了要有声音：store.js 会把坏文件改名备份并登记，这里把它们打进日志。
+  // 以前是 catch 成空分片、下一次写入直接覆盖 —— 谁也不知道记忆曾经丢过。
+  try {
+    for (const c of memory.takeCorruptions()) {
+      log.warn(`记忆文件坏了：${c.file}（${c.why}）${c.backup ? `，原文件已备份到 ${c.backup}` : ''}`)
+    }
+  } catch {}
 
   // ---------- 人格与规则：注入到两个 preset 的提示词变量 ----------
   const variable = (n, fn) => ctx.effect(() => ctx.systemPrompt.variable(n, fn), `wecom-bot: 变量 ${n}`)
@@ -106,7 +116,19 @@ export function apply(ctx) {
   variable('wecom_context', () => contextLineOf())
 
   // ---------- 会话中枢 ----------
-  const hub = createHub({ ctx, log: logger.child('hub'), getConfig })
+  const hub = createHub({
+    ctx,
+    log: logger.child('hub'),
+    getConfig,
+    // 档位变了换新会话时，旧会话要连挂在上面的工具一起退役。
+    // 只归档不摘工具的话，旧会话里的工具还活着；只摘工具不归档的话，
+    // 它还在侧栏里、点开是个空壳。两样都得做（见 chat/hub.js 的 agentFor）。
+    onRetire: (staleSid) => {
+      try { unmountOne(staleSid) } catch {}
+      sessionChat.delete(staleSid)
+      turnState.delete(staleSid)
+    },
+  })
   // 单聊会话 ID 的换算结果要装回内存 —— 换算靠「这个人最近给我发过消息」，
   // 重启之后这个前提就没了；不载入落盘的那份，从侧栏点开历史会话发图发文件会一律算不出来。
   hydrateChatIds({ log: logger.child('chatid') })
@@ -235,6 +257,8 @@ export function apply(ctx) {
   let everConnected = false // 首次连上不补拉；断开后再连上才补
   // secret 是异步从凭据库拿的；这里留一份同步镜像，供 /state 与就绪判断用
   let secretCache = ''
+  // 当前这条长连接是用哪个 secret 建起来的 —— 用来判断「用户改了密钥要不要重连」
+  let lastConnectSecret = ''
 
   async function refreshSecret() {
     try {
@@ -444,8 +468,16 @@ export function apply(ctx) {
     const reqId = frame?.headers?.req_id
     if (!reqId) { log.warn('没有 req_id，发不出去'); return }
     if (silent) return
+    // ⚠ 没连上时 client 是 null，`await undefined` 不会抛错 —— 以前会顺着往下走，
+    //   把「根本没发出去」的话记进活动和聊天流水，还给模型回「发出去了」。
+    //   先把「能不能发」判死，再动任何记录。
+    const c = client
+    if (!c) {
+      log.warn(`回复发不出去（长连接没建起来）：${String(text).slice(0, 40)}`)
+      throw new Error('长连接没建起来，这条没发出去')
+    }
     try {
-      await client?.respond(reqId, { msgtype: 'markdown', markdown: { content: text } })
+      await c.respond(reqId, { msgtype: 'markdown', markdown: { content: text } })
       recordActivity({ kind: 'out', chatId: frame.__chatId || '', text, name: frame.__chatName || '' })
       // 机器人自己说的话也要进流水：提炼时要能看出「对方问-它怎么答-对方满意了没」，
       // 只有对方的话会把一段对话切成孤立的问句，学不到做法。
@@ -515,12 +547,18 @@ export function apply(ctx) {
     const where = chat.kind === 'group' ? `群「${chat.groupName || chat.name || ''}」里` : '私聊里'
     const head = `【现在跟你说话的人】${name || '（没名字）'}${chat.userId ? `（ID ${chat.userId}）` : ''}，在${where}。`
     let mine = []
+    // ids 必须在 try 外面声明：下面 filter 里要用它判断「这条记忆是不是他名下某个渠道记的」。
+    // 以前它写在 try 里面，const 是块级作用域，出了 try 就不存在 —— 于是只要
+    // 记忆召回非空（走到 filter）就必抛 ReferenceError: ids is not defined，
+    // 整轮在构造提示词时挂掉，用户那边看到的是机器人彻底不回话。
+    // 更阴的是它只在「召回到东西」时触发：新会话看着好好的，一旦有了记忆就全崩。
+    let ids = []
     try {
       // 多渠道同一个人：把他名下所有渠道的 id 一起拿去查。
       // 单渠道时 aboutList 就是 [他这一个 id]，和以前完全等价；
       // 接上第二个渠道之后，企微里记的事在那边也召得回来（见 core/people.js）。
       const pid = people.personOf('wecom', chat.userId || '', name)
-      const ids = pid ? people.userIdsOf(pid) : []
+      ids = pid ? people.userIdsOf(pid) : []
       mine = memory.recall('', {
         about: chat.userId || '',
         aboutList: ids.length > 1 ? ids : [],
@@ -663,16 +701,22 @@ export function apply(ctx) {
       turnState.set(sid, { chat, frame, text: '', reasoning: '', lastTurn: -1, startedAt: Date.now(), said: merged, finishTurn })
 
       // 附件
+      // ⚠ 必须遍历整批（items），不能只看 items[0]：
+      //   合并窗口里连着发「图1 图2 图3」是很常见的，以前只取 first 的附件，
+      //   后两条的图直接丢掉；而且 merged 正文非空时 droppedImages 是空的，
+      //   连「你并没有看到图」那句兜底都不会出现 —— 模型会对着 [图片][图片] 编内容。
       const attachments = []
       const droppedImages = []
-      for (const img of first.images || []) {
-        // admitImage 返回的已经是登记好的完整块 { type:'image', attachment:<ref> }。
-        // 绝不能再套一层 { type:'image', attachment:<那块> } —— 套壳会被写进会话历史，
-        // 之后每轮回放内核读 ref.attachmentId 拿到 undefined → "Attachment reference is invalid."，
-        // 连后面发的纯文字也一起卡死。登记失败时返回 null，下面 filter 会滤掉。
-        const block = await admitImage(img)
-        if (block) attachments.push(block)
-        else droppedImages.push(img?.mimeType || '未知格式')
+      for (const it of items) {
+        for (const img of it.images || []) {
+          // admitImage 返回的已经是登记好的完整块 { type:'image', attachment:<ref> }。
+          // 绝不能再套一层 { type:'image', attachment:<那块> } —— 套壳会被写进会话历史，
+          // 之后每轮回放内核读 ref.attachmentId 拿到 undefined → "Attachment reference is invalid."，
+          // 连后面发的纯文字也一起卡死。登记失败时返回 null，下面 filter 会滤掉。
+          const block = await admitImage(img)
+          if (block) attachments.push(block)
+          else droppedImages.push(img?.mimeType || '未知格式')
+        }
       }
       let promptText = merged
       // 图被内核拒掉时必须在正文里留一句，否则模型只看到「[图片]」两个字，
@@ -682,9 +726,11 @@ export function apply(ctx) {
         promptText += `\n\n[系统提示：对方发来 ${droppedImages.length} 张图（${types}），`
           + '那个格式这台机器读不了，你并没有看到图。如实告诉对方换个格式（JPG/PNG）重发，不要猜图里是什么。]'
       }
-      for (const f of first.files || []) {
-        const p = saveInboundFile(first, f)
-        if (p) promptText += `\n\n[对方发来一个文件，已存到：${p}]`
+      for (const it of items) {
+        for (const f of it.files || []) {
+          const p = saveInboundFile(it, f)
+          if (p) promptText += `\n\n[对方发来一个文件，已存到：${p}]`
+        }
       }
       // @ 前缀可能没剥干净（企微后台改了名，配置里的名字还是旧的）。
       // 只在这条消息上挂一句，不进系统提示 —— 系统提示每轮都带，那是纯噪音；
@@ -780,10 +826,43 @@ export function apply(ctx) {
       const safe = String(file.name || 'file').replace(/[\\/:*?"<>|]/g, '_').slice(-80)
       const p = join(dir, `${Date.now().toString(36)}-${safe}`)
       writeFileSync(p, Buffer.from(file.data))
+      pruneInboundFiles(dir)
       return p
     } catch (error) {
       log.warn(`落盘失败：${error.message}`)
       return ''
+    }
+  }
+
+  // 收进来的文件要有人扫。以前只写不删：群聊里每张图、每个文档都往
+  // dataDir/media 里堆着，一年下来能吃掉几个 G，用户完全不知道。
+  // 策略：超过 7 天且超过 300 个的删掉（先按时间老的删），
+  // 两条都满足才删 —— 只按天数删会误伤刚聊完还想让机器人回看的文件。
+  const MEDIA_KEEP_MS = 7 * 24 * 60 * 60 * 1000
+  const MEDIA_KEEP_MAX = 300
+  function pruneInboundFiles(dir) {
+    try {
+      const entries = []
+      for (const name of readdirSync(dir)) {
+        const full = join(dir, name)
+        try {
+          const st = statSync(full)
+          if (st.isFile()) entries.push({ full, at: st.mtimeMs })
+        } catch {}
+      }
+      if (entries.length <= MEDIA_KEEP_MAX) return
+      entries.sort((a, b) => a.at - b.at)
+      const cutoff = Date.now() - MEDIA_KEEP_MS
+      const excess = entries.length - MEDIA_KEEP_MAX
+      let removed = 0
+      for (const e of entries) {
+        if (removed >= excess) break
+        if (e.at > cutoff) break // 剩下的都是新的，不删
+        try { unlinkSync(e.full); removed += 1 } catch {}
+      }
+      if (removed > 0) log.debug(`清理了 ${removed} 个旧入站文件，剩 ${entries.length - removed} 个`)
+    } catch (error) {
+      log.debug(`清理入站文件失败：${error.message}`)
     }
   }
 
@@ -1077,6 +1156,11 @@ export function apply(ctx) {
     getConfig,
     mcpFor,
     chatOfSession,
+    // 发给别人那道闸门要用两样东西：
+    //   · lastText —— 管理员这一轮的原话，判断他到底点没点头（和 wecom_send_as_me 一个套路）；
+    //   · people   —— 把「发给老王」这种名字翻成 userid，查不到就如实说查不到，绝不猜。
+    lastText: (sid) => turnState.get(sid)?.said || '',
+    people,
     log: logger.child('local'),
   })
 
@@ -1199,6 +1283,21 @@ export function apply(ctx) {
     list.push(...douyinTools)
     return list
   }
+  // 摘掉一个会话上挂着的工具。
+  //
+  // 为什么要单独一个函数：以前这几处（清身份、换工作区、重置会话映射、清会话）
+  // 都是直接 `mounted.delete(k)` —— 只把 Map 里的条目丢了，注册时拿到的 disposer
+  // 一个都没调。工具还挂在 agent 的 scope 上，下一条消息重新挂载时
+  // `prev` 已经是 undefined，于是走「全新挂载」，同名工具二次注册全部失败，
+  // 这个会话从此没有任何 wecom_* 工具，只能重启插件才能恢复。
+  function unmountOne(sid) {
+    const prev = mounted.get(sid)
+    mounted.delete(sid)
+    if (!prev) return
+    for (const off of prev.offs) { try { off() } catch {} }
+    if (prev.restrictOff) { try { prev.restrictOff() } catch {} }
+  }
+
   async function mountToolsNow(agent, chat, level, sid) {
     const list = await toolsFor(level, chat)
     // 长任务关掉时要在主人私聊里藏掉 jobs/schedule —— 这个状态进 key，
@@ -1282,11 +1381,19 @@ export function apply(ctx) {
     adoptTried.add(id)
     sessionChat.set(id, chat)
     fireAndForget((async () => {
-      const agent = await hub.resolveAgent(id)
-      await mountTools(agent, chat, hub.levelFor(cfg, chat), id)
-      adopted.add(id)
-      log.info(`从侧栏点开的会话 ${id.slice(-8)} 已认领：${chat.kind} ${chat.userId}（工具已补挂）`)
-    })(), '认领会话并补挂工具', log, 'debug')
+      try {
+        const agent = await hub.resolveAgent(id)
+        await mountTools(agent, chat, hub.levelFor(cfg, chat), id)
+        adopted.add(id)
+        log.info(`从侧栏点开的会话 ${id.slice(-8)} 已认领：${chat.kind} ${chat.userId}（工具已补挂）`)
+      } catch (error) {
+        // 认领失败要把占位撤掉，否则这个会话永久放弃 —— 侧栏点开的历史会话
+        // 再也没有 wecom_* 工具，只能重启插件。以前这里失败连日志都只有 debug。
+        adoptTried.delete(id)
+        sessionChat.delete(id)
+        log.warn(`认领会话 ${id.slice(-8)} 失败（下次点开再试）：${error.message}`)
+      }
+    })(), '认领会话并补挂工具', log, 'warn')
   }
 
   // ---------- 面板接口 ----------
@@ -1329,9 +1436,19 @@ export function apply(ctx) {
       next = { ...next, botNameAliases: [oldName, ...kept].slice(0, 5) }
     }
     cfg = saveConfig(next)
-    if (before.enabled !== cfg.enabled || before.botId !== cfg.botId) {
+    // 重连条件里必须带上「密钥变了」：以前只看 enabled / botId，
+    // 在面板上改了 secret 之后，旧长连接还拿着旧凭据跑着 —— 表现是
+    // 「改了密钥，还是连不上/还是旧身份」，得重启插件才好。
+    //
+    // ⚠ 只在「已经有一条连接」时才重连：没连接时下一次 startConnection 自然会
+    //   读到新密钥，不必多此一举 —— 而且插件正在卸载/正被测试收尾时，
+    //   多起的这一条连接会一直挂着，把 http.close() 拖住。
+    const secretChanged = Boolean(client) && secretCache !== lastConnectSecret
+    if (before.enabled !== cfg.enabled || before.botId !== cfg.botId || secretChanged) {
+      const target = secretCache
       fireAndForget((async () => {
         await stopConnection()
+        lastConnectSecret = target
         if (cfg.enabled) await startConnection()
       })(), '按配置重连', log)
     }
@@ -1673,9 +1790,13 @@ export function apply(ctx) {
       try { fn(); done.push(name) } catch (error) { failed.push(`${name}（${error.message}）`) }
     }
     step('会话映射', () => {
-      for (const [k] of sessionChat) { sessionChat.delete(k); mounted.delete(k) }
+      for (const [k] of sessionChat) { sessionChat.delete(k); unmountOne(k) }
       for (const sid of [...turnState.keys()]) turnState.delete(sid)
       hub.forgetSessions()
+      // 会话映射的短缓存也得跟着清：不清的话换机器人之后的 5 秒内，
+      // 反查还会从缓存里拿到上一台的会话 → 认领、挂工具、发消息全朝旧身份去。
+      mapCache = null
+      mapCacheAt = 0
     })
     step('补拉水位', () => {
       backfill.reset()
@@ -2131,6 +2252,17 @@ export function apply(ctx) {
     try { mkdirSync(dir, { recursive: true }) } catch (error) {
       return { ok: false, message: `目录建不出来：${error.message}` }
     }
+    // 只 mkdir 不够：目录能建不代表能写（只读盘、企业策略锁、权限、
+    // 或者目录存在但属于别的账户）。这里真写一个探针文件再删掉 ——
+    // 不验证就切过去的话，用户配完一切正常，下一条消息建会话时才炸，
+    // 而且那时候报的是「恢复会话失败」这种跟「改目录」毫无关系的错。
+    const probe = join(dir, `.wecom-write-test-${Date.now()}`)
+    try {
+      writeFileSync(probe, 'ok', 'utf8')
+      unlinkSync(probe)
+    } catch (error) {
+      return { ok: false, message: `这个目录能建但写不进去：${error.message}。换一个目录试试。` }
+    }
 
     // 1) 写配置（必须走 setConfig —— 直接 saveConfig 只落盘不更新内存里的 cfg）
     // 工作区缓存按新路径重新找（或新建）
@@ -2138,7 +2270,7 @@ export function apply(ctx) {
 
     // 2) 清掉内存里的会话映射，让下一条消息在新工作区里开新会话
     let moved = 0
-    for (const [k] of sessionChat) { sessionChat.delete(k); mounted.delete(k); moved++ }
+    for (const [k] of sessionChat) { sessionChat.delete(k); unmountOne(k); moved++ }
     for (const sid of [...turnState.keys()]) turnState.delete(sid)
     hub.forgetSessions()
 
@@ -2252,7 +2384,7 @@ export function apply(ctx) {
   })
   route('/reset', async () => {
     const n = Object.keys(hub.sessionMap()).length
-    for (const [k, chat] of sessionChat) { sessionChat.delete(k); mounted.delete(k) }
+    for (const [k, chat] of sessionChat) { sessionChat.delete(k); unmountOne(k) }
     return { ok: true, message: `已经重置 ${n} 个会话映射（下次来消息会重开）` }
   })
 
@@ -2284,7 +2416,7 @@ export function apply(ctx) {
     sessions: () => {
       // 会话映射：内存 + sessions.json 一起清，再让 hub 把那批会话忘掉。
       // 不清 hub 那半边的话，下次来消息 hub 还认得旧 sid，会接着往旧会话里写。
-      for (const [k] of sessionChat) { sessionChat.delete(k); mounted.delete(k) }
+      for (const [k] of sessionChat) { sessionChat.delete(k); unmountOne(k) }
       for (const sid of [...turnState.keys()]) turnState.delete(sid)
       try { hub.forgetSessions() } catch {}
       mapCache = null
@@ -2303,6 +2435,7 @@ export function apply(ctx) {
       //   saveConfig 落一份干净的。三处配合起来才是「真的回到刚装好」。
       cfg = saveConfig({ ...DEFAULTS })
       secretCache = ''
+      lastConnectSecret = ''
       mcpPool.clear()
     },
     browser: () => { try { browser.shutdown() } catch {} },
@@ -2321,6 +2454,7 @@ export function apply(ctx) {
     }
     try { await secrets.unset(REF.secret) } catch (error) { warns.push(`机器人 secret（${error.message}）`) }
     secretCache = ''
+    lastConnectSecret = ''
     mcpPool.clear()
     return warns
   }
@@ -2485,7 +2619,13 @@ export function apply(ctx) {
   flushLog()
   log.info(`WeCom Bot ${VERSION} 已加载（${cfg.enabled ? '开关开' : '开关关'}）`)
   return () => {
-    for (const [, v] of mounted) for (const off of v.offs) { try { off() } catch {} }
+    // 和 unmountOne 一样成对摘：restrict 是加/解配对的，插件卸载时只解工具不清
+    // deny 规则，会把「长任务工具被藏掉」这个状态留给下一个插件实例。
+    for (const [, v] of mounted) {
+      for (const off of v.offs) { try { off() } catch {} }
+      if (v.restrictOff) { try { v.restrictOff() } catch {} }
+    }
+    mounted.clear()
     flushLog()
   }
 }

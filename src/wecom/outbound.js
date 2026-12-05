@@ -18,23 +18,27 @@ import { readFile, stat } from 'node:fs/promises'
 import { basename, extname } from 'node:path'
 import { asLog } from '../core/safe.js'
 import { withChatId, isInvalidChatId } from './chatid.js'
+import { MCP_UPLOAD_MAX_BYTES, MCP_ARG_MAX_BYTES } from './media.js'
 
 /**
- * 单文件上限：20 MiB。
+ * 单文件上限：768 KB。
  *
- * 这不是我们自己挑的数字，是企微「文件素材」的服务端硬上限 ——
- * 实测 20 MB 能过，20.5 MB 就报 `invalid file size (errcode 40006)`，
- * 二分到 0.25 MB 精度也没找到比 20 MiB 更高的边界。
- * 所以这里卡死 20 MiB：卡在 20 和 50 之间任何一个数都是白卡，
- * 用户会先传上去、再被服务端拒，还得猜是为什么。
+ * ⚠ 以前这里写的是 20 MiB，注释还论证了一通「20 MB 能过、20.5 MB 报 40006」。
+ * 那套数字属于旧的长连接 / 表单通道，**在现在这条 MCP 上传通道上根本不成立**。
  *
- * 顺带一提：46 MB 左右会先撞另一道墙（`total_size ... no more than 29000000`，
- * errcode 40058），那道墙比 20 MiB 高，轮不到它管我们。
- * base64 之后约 27 MB，还在 MCP 请求体的承受范围内。
+ * 现在这条路的真实瓶颈在 MCP 的参数层：一次 tools/call 的 arguments 总长
+ * 上限 1048576 字节（1 MiB）。真机二分过：base64 正好 1048576 字节时
+ * 报 `errcode 40058 arguments exceed max length 1048576`，1047212 字节成功；
+ * 换算成原文件是 785408 过、786432 撞墙。
+ *
+ * 所以「20 MB 以内直接发」这句话是假的 —— 超过约 767 KB 的文件
+ * 会先传到一半才被参数层拒掉，而用户看到的是「发了没反应」。
+ * 现在把这个数写实，超了就明说去走微盘。
  */
-export const MAX_FILE_BYTES = 20 * 1024 * 1024
-/** 图片压到这个预算内（企微图片有自己的限制，超了会失败） */
-const IMAGE_BUDGET = 1_400_000
+export const MAX_FILE_BYTES = MCP_UPLOAD_MAX_BYTES
+// 这里原来还有一个 IMAGE_BUDGET = 1_400_000，全插件没有任何地方引用它，
+// 但它写着一个比上传上限还大的数 —— 留着只会让人以为「图片按 1.4 MB 算」。
+// 图片预算的唯一出处是 media.js 的 IMAGE_FIT_TARGET（= MCP_UPLOAD_MAX_BYTES）。
 
 const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.heic'])
 
@@ -49,6 +53,12 @@ export class SendFileError extends Error {
 
 export function isImagePath(p) {
   return IMAGE_EXT.has(extname(String(p || '')).toLowerCase())
+}
+
+/** 字节数 → 好读的 KB/MB。这堵墙在 768 KB，用 MB 讲会变成「0.7 MB」，看不出卡在哪 */
+export function fmtKB(bytes) {
+  const n = Number(bytes) || 0
+  return n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`
 }
 
 /**
@@ -97,8 +107,11 @@ export async function uploadMedia({ buffer, fileName, type = 'file' }, { mcpFor,
         if (fit.overBudget) {
           // 压到极限还是超预算：拒绝，别传上去赌企微会不会收。
           // 赌输的代价是「用户以为配好了图，对面永远收不到」，而他无从察觉。
-          tooLarge = `这张图压到极限还有 ${(fit.data.length / 1048576).toFixed(1)} MB，超过企微图片上限。`
-            + '换一张小点的，或者先把它缩小再传。'
+          tooLarge = fit.reason === 'no-sharp'
+            ? `这张图 ${(fit.data.length / 1048576).toFixed(1)} MB，超过企微图片上限，而这台机器没装 sharp、压不了。`
+              + '装上 sharp（重装插件会一起装），或者换一张小点的图。'
+            : `这张图压到极限还有 ${(fit.data.length / 1048576).toFixed(1)} MB，超过企微图片上限。`
+              + '换一张小点的，或者先把它缩小再传。'
         } else if (fit.data !== data) {
           data = fit.data
           const base = fileName.replace(/\.[^.]+$/, '')
@@ -116,6 +129,19 @@ export async function uploadMedia({ buffer, fileName, type = 'file' }, { mcpFor,
     type,
     file_name: fileName || `file-${Date.now()}`,
     base64_content: data.toString('base64'),
+  }
+
+  // 上传前先按真实上限拦一次。让 MCP 报 40058 的话，用户看到的只是一串
+  // 「arguments exceed max length 1048576」，既不知道是哪一步、也不知道该缩到多少。
+  // 这里自己算 base64 长度，说清楚「多大、超了多少、怎么办」。
+  const argBytes = Buffer.byteLength(JSON.stringify(payload), 'utf8')
+  if (argBytes > MCP_ARG_MAX_BYTES) {
+    throw new SendFileError(
+      `${fmtKB(data.length)} 的文件编码后 ${fmtKB(argBytes)}，超过一次能传的上限 ${fmtKB(MCP_ARG_MAX_BYTES)}。` +
+      '（base64 会把体积放大三分之一，所以原始文件得在 768 KB 以内）' +
+      '大文件先传微盘再把链接发过去。',
+      'too_large',
+    )
   }
 
   let result
@@ -145,7 +171,7 @@ export async function sendLocalFile({ path, chatId, chatType, msgType }, { mcpFo
   if (!st || !st.isFile()) throw new SendFileError(`找不到文件：${path}`, 'no_file')
   if (st.size > MAX_FILE_BYTES) {
     throw new SendFileError(
-      `文件 ${(st.size / 1048576).toFixed(1)} MB，超过单次上限 ${MAX_FILE_BYTES / 1048576} MB。` +
+      `文件 ${fmtKB(st.size)}，超过单次能传的上限 ${fmtKB(MAX_FILE_BYTES)}。` +
       `大文件先传微盘再把链接发过去（微盘单文件上限 20 GB）。`,
       'too_large',
     )
@@ -207,7 +233,13 @@ export async function uploadToDisk({ path, folderId }, { mcpFor, log: logRaw = (
   const st = await stat(path).catch(() => null)
   if (!st || !st.isFile()) throw new SendFileError(`找不到文件：${path}`, 'no_file')
 
-  const args = { file_path: path, file_name: basename(path) }
+  // ⚠ 参数名是 content_path，不是 file_path ——
+  // disk_files_upload 的真实 schema 里 properties 只有
+  // content_path / file_content_media / file_name / folder_id 四个，
+  // 而且 required 是 file_content_media（传 media_id 那条路）。
+  // 以前这里传 { file_path, file_name }：字段名不存在、必填项也没给，
+  // 两头都错，所以永远传不上去。
+  const args = { content_path: path, file_name: basename(path) }
   if (folderId) args.folder_id = folderId
   try {
     const r = await disk.call('disk_files_upload', args)

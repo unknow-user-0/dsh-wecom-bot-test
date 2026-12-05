@@ -22,7 +22,7 @@
 
 import { readFile, stat } from 'node:fs/promises'
 import { basename, extname } from 'node:path'
-import { uploadMedia, isImagePath, MAX_FILE_BYTES } from '../wecom/outbound.js'
+import { uploadMedia, isImagePath, MAX_FILE_BYTES, fmtKB } from '../wecom/outbound.js'
 import { withChatId } from '../wecom/chatid.js'
 import { helpUrl } from '../wecom/mcp.js'
 import { asLog, fireAndForget, messageOf } from '../core/safe.js'
@@ -168,7 +168,7 @@ export function createPlaceholder({ getConfig, getClient, mcpFor, log: logRaw, c
     const st = await stat(path).catch(() => null)
     if (!st || !st.isFile()) throw new Error(`预回复图不存在：${path}`)
     if (st.size > MAX_FILE_BYTES) {
-      throw new Error(`预回复图 ${(st.size / 1048576).toFixed(1)} MB，超过 ${MAX_FILE_BYTES / 1048576} MB 上限`)
+      throw new Error(`预回复图 ${fmtKB(st.size)}，超过 ${fmtKB(MAX_FILE_BYTES)} 上限（base64 会放大三分之一）`)
     }
     const key = `${path}|${st.size}|${st.mtimeMs}`
     if (cached && cached.key === key && Date.now() - cached.at < MEDIA_TTL_MS) return cached.mediaId

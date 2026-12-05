@@ -43,6 +43,22 @@ export class WecomUncertainError extends Error {
   }
 }
 
+/**
+ * 肯定没发出去（socket 没开 / send 抛错）：与「结果不明」是两回事。
+ *
+ * 为什么要分开：以前这两种情况都扔 WecomUncertainError，上层只能一律当成
+ * 「可能发出去了」，于是既不敢重发、又不敢说没发 —— 用户看到的是「没反应」。
+ * 其实本地 send 都没成功时，企微那边一定什么都没收到，可以放心地告诉对方
+ * 「这条没发出去」，必要时能安全重试。
+ */
+export class WecomNotSentError extends Error {
+  constructor(message) {
+    super(message)
+    this.name = 'WecomNotSentError'
+    this.notSent = true
+  }
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 export function createWecomClient(options) {
@@ -68,7 +84,14 @@ export function createWecomClient(options) {
   let reconnectTimer
   let reconnectDelay = 2_000
   let reqSeq = 0
-  const inflight = new Map()     // reqId → { resolve, reject, timer }
+  // reqId → [{ resolve, reject, timer }]
+  //
+  // ⚠ 值是「队列」不是单个 waiter：被动回复用的是**入站消息的 req_id**
+  //   （aibot_respond_msg 必须带原 req_id），而同一轮里预回复和正式回复可能
+  //   同时用同一个 req_id 在途。以前这里是 Map<reqId, waiter>，后者 set 会
+  //   直接覆盖前者 —— 前一个 promise 永远不 settle（只能等 15 秒超时），
+  //   而两个响应帧里先到的那帧会被后到的 waiter 认领，结果对错人。
+  const inflight = new Map()
   const msgListeners = []
   const eventListeners = []
   const stateListeners = []
@@ -94,12 +117,30 @@ export function createWecomClient(options) {
   }
 
   function clearInflight(reason) {
-    for (const [, waiter] of inflight) {
-      clearTimeout(waiter.timer)
-      // 在途请求随连接拆除结果不明 —— 按 uncertain 终结，不伪装成确定性失败
-      waiter.reject(new WecomUncertainError(reason))
+    for (const [, waiters] of inflight) {
+      for (const waiter of waiters) {
+        clearTimeout(waiter.timer)
+        // 在途请求随连接拆除结果不明 —— 按 uncertain 终结，不伪装成确定性失败
+        waiter.reject(new WecomUncertainError(reason))
+      }
     }
     inflight.clear()
+  }
+
+  /** 把 waiter 挂到 reqId 的队列上 */
+  function pushWaiter(reqId, waiter) {
+    const list = inflight.get(reqId)
+    if (list) list.push(waiter)
+    else inflight.set(reqId, [waiter])
+  }
+
+  /** 把某个 waiter 从队列里摘掉（超时 / send 失败时用；不能整条删，别人还在等） */
+  function dropWaiter(reqId, waiter) {
+    const list = inflight.get(reqId)
+    if (!list) return
+    const i = list.indexOf(waiter)
+    if (i >= 0) list.splice(i, 1)
+    if (!list.length) inflight.delete(reqId)
   }
 
   /** 发一帧并等响应（req_id 关联） */
@@ -109,23 +150,26 @@ export function createWecomClient(options) {
       // 这里只看 socket 是否处于 OPEN。
       const OPEN = Ws?.OPEN ?? 1
       if (!ws || ws.readyState !== OPEN) {
-        reject(new WecomUncertainError('长连接未就绪'))
+        // 本地根本没发出去，企微一定没收到 —— 不是「结果不明」，是「肯定没发」。
+        reject(new WecomNotSentError('长连接未就绪，这条没发出去'))
         return
       }
       const reqId = frame.headers?.req_id || newReqId(prefix)
       frame.headers = { ...(frame.headers || {}), req_id: reqId }
-      const timer = setTimeout(() => {
-        inflight.delete(reqId)
+      const waiter = { resolve, reject, timer: 0 }
+      waiter.timer = setTimeout(() => {
+        dropWaiter(reqId, waiter)
         reject(new WecomUncertainError(`请求超时（${prefix}）`))
       }, timeoutMs)
-      timer.unref?.()
-      inflight.set(reqId, { resolve, reject, timer })
+      waiter.timer.unref?.()
+      pushWaiter(reqId, waiter)
       try {
         ws.send(JSON.stringify(frame))
       } catch (error) {
-        clearTimeout(timer)
-        inflight.delete(reqId)
-        reject(new WecomUncertainError(`发送失败：${error.message}`))
+        clearTimeout(waiter.timer)
+        dropWaiter(reqId, waiter)
+        // send 抛错 = 帧没进 socket，同样可以肯定没发出去
+        reject(new WecomNotSentError(`发送失败：${error.message}`))
       }
     })
   }
@@ -139,9 +183,13 @@ export function createWecomClient(options) {
 
     // 响应帧：无 cmd、带 errcode，按 req_id 关联
     if (frame.cmd === undefined && reqId !== undefined) {
-      const waiter = inflight.get(reqId)
+      // 同一 req_id 可能有多帧在途（预回复 + 正式回复），按先进先出认领。
+      // 企微对同一 req_id 的响应本身不保证顺序，但同序认领是这里能做到的最优：
+      // 覆盖式 Map 时代「后 set 的 waiter 认领先到的帧」才是真正的错配。
+      const queue = inflight.get(reqId)
+      const waiter = queue && queue.length ? queue.shift() : null
+      if (queue && queue.length === 0) inflight.delete(reqId)
       if (waiter) {
-        inflight.delete(reqId)
         clearTimeout(waiter.timer)
         const errcode = Number(frame.errcode ?? 0)
         if (errcode === 0) waiter.resolve(frame)
@@ -164,6 +212,11 @@ export function createWecomClient(options) {
       if (type === 'disconnected_event') {
         kicked = true
         connected = false
+        // 被踢之后这条连接不会再回来了，在途请求必须当场终结、心跳必须停 ——
+        // 以前只改状态不动这些：每个在途请求都要干等 15 秒超时才 reject，
+        // 心跳还接着往一条死连接上发帧，日志里继续刷无关的失败。
+        stopHeartbeat()
+        clearInflight('被新连接踢下线')
         setState({ connected: false, kicked: true, reason: '被新连接踢下线（同一机器人只能有一个长连接）' })
         log('warn', '被新连接踢下线 —— 已禁用自动重连，避免互踢')
       }

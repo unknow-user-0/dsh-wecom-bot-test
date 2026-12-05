@@ -14,7 +14,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from 'node:fs'
 import { join, dirname, basename } from 'node:path'
 import { homedir } from 'node:os'
-import { spawn, execFileSync } from 'node:child_process'
+import { spawn, execFile } from 'node:child_process'
 import {
   ASR_MODELS,
   WHISPER_PKG,
@@ -41,14 +41,18 @@ export function isLoopback(baseUrl) {
  *
  * 仅 Windows 实现（本插件的托管拉起本来就是 Windows 优先：上游那条 bat 分支也是 win32 才有）。
  * 拿不到就返回空数组 —— 宁可重启失败，也不要误杀。
+ *
+ * ⚠ 必须是异步：这里要跑 netstat 和（每个 pid 一次）PowerShell，最坏几十秒。
+ *   同步版会把整个 host 的事件循环钉死 —— 那时候所有会话的消息、心跳、面板请求
+ *   全都卡住，用户看到的是「机器人突然不动了」，而日志里只有一条 ASR 重启。
  */
-export function portOwners(port) {
+export async function portOwners(port) {
   const n = Number(port)
   if (!Number.isInteger(n) || n <= 0) return []
   const pids = new Set()
   if (process.platform === 'win32') {
     try {
-      const out = execFileSync('netstat', ['-ano', '-p', 'tcp'], { encoding: 'utf8', timeout: 5000 })
+      const out = await run('netstat', ['-ano', '-p', 'tcp'], 5000)
       const re = new RegExp(`:${n}\\s+\\S+\\s+LISTENING\\s+(\\d+)`, 'i')
       for (const line of out.split(/\r?\n/)) {
         const m = line.match(re)
@@ -57,38 +61,50 @@ export function portOwners(port) {
     } catch {}
   } else {
     try {
-      const out = execFileSync('lsof', ['-nP', `-iTCP:${n}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8', timeout: 5000 })
+      const out = await run('lsof', ['-nP', `-iTCP:${n}`, '-sTCP:LISTEN', '-t'], 5000)
       for (const s of out.split(/\s+/)) if (/^\d+$/.test(s)) pids.add(Number(s))
     } catch {}
   }
   if (!pids.size) return []
-  return [...pids].map((pid) => ({ pid, cmd: processCmdline(pid) }))
+  const out = []
+  for (const pid of pids) out.push({ pid, cmd: await processCmdline(pid) })
+  return out
+}
+
+/** 跑一个外部命令，返回 stdout（超时/失败就 reject）。 */
+function run(cmd, args, timeoutMs, opts = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, ...opts }, (error, stdout) => {
+      if (error) reject(error)
+      else resolve(String(stdout || ''))
+    })
+  })
 }
 
 /** 取进程命令行；拿不到就返回空串（判断时按「不认识」处理，不杀）。 */
-function processCmdline(pid) {
+async function processCmdline(pid) {
   try {
     if (process.platform === 'win32') {
       // 必须先强制 PowerShell 用 UTF-8 输出，否则中文路径会被按 GBK 写出来、
       // 我们再按 UTF-8 读 → 变成一片问号，全路径比对必然失配（踩过）。
-      const out = execFileSync('powershell', [
+      const out = await run('powershell', [
         '-NoProfile', '-NonInteractive', '-Command',
         '[Console]::OutputEncoding=[Text.Encoding]::UTF8;'
         + `(Get-CimInstance Win32_Process -Filter 'ProcessId=${Number(pid)}').CommandLine`,
-      ], { encoding: 'utf8', timeout: 8000, windowsHide: true })
+      ], 8000)
       return String(out || '').trim()
     }
-    return String(execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8', timeout: 5000 }) || '').trim()
+    return String(await run('ps', ['-p', String(pid), '-o', 'command='], 5000) || '').trim()
   } catch {
     return ''
   }
 }
 
 /** 结束一个进程（连带子进程）。返回是否成功。 */
-function killPid(pid) {
+async function killPid(pid) {
   try {
     if (process.platform === 'win32') {
-      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', timeout: 8000, windowsHide: true })
+      await run('taskkill', ['/PID', String(pid), '/T', '/F'], 8000, { stdio: 'ignore' })
     } else {
       process.kill(Number(pid), 'SIGKILL')
     }
@@ -843,9 +859,9 @@ export function createAsr({ log, getHostService, getExtraDirs }) {
     const killed = []
     const skipped = []
     for (const port of ports) {
-      for (const item of portOwners(port)) {
+      for (const item of await portOwners(port)) {
         if (ownedByPlan(item.cmd, plans)) {
-          if (killPid(item.pid)) killed.push({ pid: item.pid, port })
+          if (await killPid(item.pid)) killed.push({ pid: item.pid, port })
           else skipped.push({ pid: item.pid, port, why: '杀不掉' })
         } else {
           skipped.push({ pid: item.pid, port, why: '命令行对不上我们的启动配置' })

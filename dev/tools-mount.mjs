@@ -77,17 +77,19 @@ ok(newWarns === 0, '并发进来没有撞名告警', `多出 ${newWarns} 条`)
 console.log('\n③ 并发之后工具都挂上了，且只挂了一遍')
 const namesAfter = registeredNames()
 ok(namesAfter.length > 0, `挂上了 ${namesAfter.length} 个工具：${namesAfter.join(',')}`)
-// u-mount 是普通白名单用户（非主人），走 social 档：6 个基础工具 + 视频工具（有意全档位给）。
-// 基础那 6 个按下标写死，多一个少一个都不行；video_* 依机器上装没装 dsh-video-storyboard
+// u-mount 是普通白名单用户（非主人），走 social 档：5 个基础工具 + 视频工具（有意全档位给）。
+// 基础那几个按下标写死，多一个少一个都不行；video_* 依机器上装没装 dsh-video-storyboard
 // 而定，所以只验「有就成组出现」，不验具体个数 —— 以前这里写死 === 6，
 // 结果在「视频插件能找到」的机器上必红，等于把坏状态当成基线。
-const SOCIAL_BASE = ['wecom_send', 'wecom_reply', 'wecom_history', 'wecom_memory', 'wecom_send_as_me', 'douyin_watch']
+// ⚠ wecom_send 不在这一档：它是「机器人主动给别人发消息」，只能管理员用（P0-3）。
+const SOCIAL_BASE = ['wecom_reply', 'wecom_history', 'wecom_memory', 'wecom_send_as_me', 'douyin_watch']
 for (const name of SOCIAL_BASE) {
   ok(namesAfter.includes(name), `social 档有基础工具 ${name}`)
 }
 const videoNames = namesAfter.filter((n) => n.startsWith('video_'))
 ok(videoNames.length === 0 || videoNames.length >= 5, `视频工具要么没有、要么成组出现（实际 ${videoNames.length} 个）`)
 ok(!namesAfter.includes('wecom_mcp'), 'social 档不含越权工具 wecom_mcp')
+ok(!namesAfter.includes('wecom_send'), 'social 档不含越权工具 wecom_send（主动发消息只给管理员）')
 ok(!namesAfter.includes('wecom_group_history'), 'social 档不含越权工具 wecom_group_history')
 ok(!namesAfter.some((n) => /file|disk|draw/.test(n)), 'social 档不含碰本机磁盘的工具')
 

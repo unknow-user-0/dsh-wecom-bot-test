@@ -173,9 +173,9 @@ ok(asr.ownedByPlan('"C:\\x\\run.bat"', [['C:\\x\\run.bat']]), 'bat 全路径也�
 ok(asr.ownedByPlan('node "c:\\y\\bridge-asr.mjs"', [[ 'node', 'C:/y/bridge-asr.mjs' ]]), '正斜杠和反斜杠混写也能对上')
 
 console.log('\n【13】没有监听者时 portOwners 不炸')
-ok(Array.isArray(asr.portOwners(0)), '端口 0 返回数组不抛')
-ok(asr.portOwners(0).length === 0, '端口 0 没人监听')
-ok(Array.isArray(asr.portOwners(65533)), '没人用的端口返回空数组，不是抛错')
+ok(Array.isArray(await asr.portOwners(0)), '端口 0 返回数组不抛')
+ok((await asr.portOwners(0)).length === 0, '端口 0 没人监听')
+ok(Array.isArray(await asr.portOwners(65533)), '没人用的端口返回空数组，不是抛错')
 
 console.log('\n【14】没配地址时 restart 直接说清楚，不瞎折腾')
 const asr5 = asr.createAsr({ log, getHostService: () => undefined, getExtraDirs: () => [] })

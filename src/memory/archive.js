@@ -33,6 +33,13 @@ import { DATA_DIR } from '../core/config.js'
 const DIR = join(DATA_DIR, 'archive')
 const TAGS = join(DIR, 'tags.json')
 
+/**
+ * 日志注入。这个模块没有 logger 依赖（大量单测直接 import 它），
+ * 但「索引被剪了」这种事必须能看见，所以留一个可选的注入点。
+ */
+let logger = null
+export function setLog(l) { logger = l }
+
 /** 一轮最多留多少字，防一条把整个档案撑爆 */
 const MAX_QUESTION = 4000
 const MAX_ANSWER = 8000
@@ -270,6 +277,8 @@ export function recordRound(o = {}) {
   for (const t of tags) push(idx.tags, t, row.id)
   if (row.userId) push(idx.people, row.userId, row.id)
   if (row.chatId) push(idx.chats, row.chatId, row.id)
+  const pruned = pruneIndex(idx)
+  if (pruned) logger?.debug?.(`档案索引 ${m} 超上限，剪掉最旧的 ${pruned} 个 id（记录本身没动）`)
   saveIndex(m)
 
   return row
@@ -280,6 +289,34 @@ function push(map, key, value) {
   map[key].push(value)
 }
 
+/**
+ * 月索引里每个「id 数组」最多留多少条。
+ *
+ * 索引原本是只增不减的：`offsets` / `days` / `tags` / `people` / `chats` 每个月
+ * 无限长下去，用一年之后光索引就是几 MB，而且每次 recordRound 都要整份重写。
+ * 超过上限就从最旧的开始丢（对象键顺序 = 插入顺序，JSON 往返后仍然保持）。
+ * 丢掉的 id 只是「不能按偏移直接跳过去」，`getRound` 会退回去扫那个月的文件，
+ * 记录本身一条都不会少 —— 档案是「只增不删」的，剪的只能是索引。
+ */
+const MAX_INDEX_IDS = 20000
+
+function pruneIndex(idx) {
+  const ids = Object.keys(idx.offsets)
+  if (ids.length <= MAX_INDEX_IDS) return 0
+  const drop = new Set(ids.slice(0, ids.length - MAX_INDEX_IDS))
+  for (const id of drop) delete idx.offsets[id]
+  for (const k of ['days', 'tags', 'people', 'chats']) {
+    const map = idx[k]
+    if (!map || typeof map !== 'object') continue
+    for (const key of Object.keys(map)) {
+      const kept = map[key].filter((id) => !drop.has(id))
+      if (kept.length) map[key] = kept
+      else delete map[key]
+    }
+  }
+  return drop.size
+}
+
 // ---------- 读取 ----------
 
 /** 按 id 读一整轮（用偏移直接 seek，不扫文件） */
@@ -287,14 +324,41 @@ export function getRound(id, month) {
   const want = String(id || '')
   if (!want) return null
   const months = month ? [month] : listMonths()
+  let scanned = false
   for (const m of months) {
     const idx = loadIndex(m)
     const off = idx.offsets[want]
-    if (off === undefined) continue
+    if (off === undefined) {
+      // 索引被剪过（或者这份索引本身就是旧版只增不减时代留下的缺项）：
+      // 记下来，后面退回扫那个月的文件。找不到 ≠ 不存在。
+      scanned = true
+      continue
+    }
     const line = readAt(roundsFile(m), off)
     if (!line) continue
     try { return JSON.parse(line) } catch { return null }
   }
+  if (scanned || months.length) {
+    for (const m of months) {
+      const found = scanForId(roundsFile(m), want)
+      if (found) return found
+    }
+  }
+  return null
+}
+
+/** 那个月的文件里逐行找一个 id（索引剪过之后的兜底，只在缺偏移时才走） */
+function scanForId(file, want) {
+  try {
+    if (!existsSync(file)) return null
+    for (const line of readFileSync(file, 'utf8').split('\n')) {
+      if (!line.trim() || !line.includes(want)) continue
+      try {
+        const row = JSON.parse(line)
+        if (row && row.id === want) return row
+      } catch {}
+    }
+  } catch {}
   return null
 }
 
@@ -302,13 +366,25 @@ function readAt(file, offset) {
   let fd
   try {
     fd = openSync(file, 'r')
-    // 一行最长按 64KB 读；够长就不会被截断，超过说明数据异常
+    // 一次读 64KB，没读到换行就接着读 —— 不能像以前那样「一行最多 64KB」：
+    // 中文 answer 上限 8000 字 ≈ 24KB，加上 question/node/tags 和 JSON 转义，
+    // 一条满打满算的记录可以超过 64KB，截断后 JSON.parse 失败，getRound 静默返回 null，
+    // 表现是「档案里明明有这一条，就是打不开」。
+    const chunks = []
     const buf = Buffer.alloc(65536)
-    const n = readSync(fd, buf, 0, buf.length, offset)
-    if (!n) return ''
-    const text = buf.subarray(0, n).toString('utf8')
-    const nl = text.indexOf('\n')
-    return nl === -1 ? text : text.slice(0, nl)
+    let pos = offset
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, pos)
+      if (!n) break
+      const text = buf.subarray(0, n).toString('utf8')
+      const nl = text.indexOf('\n')
+      if (nl !== -1) { chunks.push(text.slice(0, nl)); break }
+      chunks.push(text)
+      pos += n
+      // 一条记录超过 4MB 就说明文件结构坏了，别无限读下去
+      if (chunks.reduce((a, c) => a + c.length, 0) > 4 * 1024 * 1024) break
+    }
+    return chunks.join('')
   } catch {
     return ''
   } finally {
