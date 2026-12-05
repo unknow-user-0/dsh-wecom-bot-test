@@ -237,7 +237,46 @@ function createTimeOf(body) {
  * @param {object} raw 回调 body
  * @param {object} message normalizeInbound 的结果（就地改 images / text）
  */
-export async function attachInboundImage(raw, message, { log = () => {} } = {}) {
+/**
+ * 读下载响应体，超过上限就当场放弃。
+ *
+ * 不能只信 Content-Length：企微那个 CDN 有时不给长度，给了也可能是错的。
+ * 所以按块累计，超了立刻 cancel —— 大文件只花掉「上限」那么多流量和内存。
+ */
+async function readCapped(response, maxBytes) {
+  const declared = Number(response.headers?.get?.('content-length') || 0)
+  if (declared > maxBytes) {
+    try { await response.body?.cancel?.() } catch {}
+    return { tooLarge: true, bytes: declared }
+  }
+  if (!response.body?.getReader) {
+    const buf = Buffer.from(await response.arrayBuffer())
+    if (buf.length > maxBytes) return { tooLarge: true, bytes: buf.length }
+    return { buf }
+  }
+  const reader = response.body.getReader()
+  const chunks = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.length
+    if (total > maxBytes) {
+      try { await reader.cancel() } catch {}
+      return { tooLarge: true, bytes: total }
+    }
+    chunks.push(Buffer.from(value))
+  }
+  return { buf: Buffer.concat(chunks) }
+}
+
+/** 字节数 → 人话 */
+function mb(bytes) {
+  const v = Number(bytes) || 0
+  return v >= 1024 * 1024 ? (v / 1024 / 1024).toFixed(1) + ' MB' : Math.round(v / 1024) + ' KB'
+}
+
+export async function attachInboundImage(raw, message, { log = () => {}, maxBytes = 30 * 1024 * 1024 } = {}) {
   const image = raw.image || {}
   const url = typeof image.url === 'string' ? image.url : ''
   const aeskey = typeof image.aeskey === 'string' ? image.aeskey : ''
@@ -250,7 +289,13 @@ export async function attachInboundImage(raw, message, { log = () => {} } = {}) 
   try {
     const response = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(20_000) })
     if (!response.ok) { fail(`下载失败 HTTP ${response.status}`); return }
-    const cipher = Buffer.from(await response.arrayBuffer())
+    const got = await readCapped(response, maxBytes)
+    if (got.tooLarge) {
+      log('warn', `入站图片超过上限：${mb(got.bytes)}`)
+      message.text = `[图片：太大了（${mb(got.bytes)}，上限 ${mb(maxBytes)}），我没接。要我看的话压小一点再发。]`
+      return
+    }
+    const cipher = got.buf
     const plain = mediaDecrypt(cipher, aeskey, looksLikeImage)
     if (plain === undefined) { fail(`解密失败 ${cipher.length} 字节`); return }
     const sniffed = sniffImageMime(plain) ?? 'image/png'
@@ -285,7 +330,7 @@ export async function attachInboundImage(raw, message, { log = () => {} } = {}) 
  * 不能用魔数校验，改用严格 PKCS#7 判定解密是否成功。
  * 文件名回调不一定给 → 取 body.file.filename / 魔数嗅探 / url 末段兜底。
  */
-export async function attachInboundFile(raw, message, { log = () => {} } = {}) {
+export async function attachInboundFile(raw, message, { log = () => {}, maxBytes = 100 * 1024 * 1024 } = {}) {
   const kind = raw.msgtype === 'video' ? 'video' : 'file'
   const node = raw[kind] || {}
   const url = typeof node.url === 'string' ? node.url : ''
@@ -303,7 +348,14 @@ export async function attachInboundFile(raw, message, { log = () => {} } = {}) {
   try {
     const response = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(60_000) })
     if (!response.ok) { fail(`下载失败 HTTP ${response.status}`); return }
-    const cipher = Buffer.from(await response.arrayBuffer())
+    const got = await readCapped(response, maxBytes)
+    if (got.tooLarge) {
+      log('warn', `${label}超过上限：${mb(got.bytes)}`)
+      message.text = `[${label}：太大了（${mb(got.bytes)}，上限 ${mb(maxBytes)}），我没接。`
+        + (kind === 'video' ? '要我看的话剪短一点或者压小一点再发。' : '换个小的再发。') + ']'
+      return
+    }
+    const cipher = got.buf
     // 内容不是图片，没法用魔数；明文兜底只在没 aeskey 时允许（避免把密文当文件）
     const plain = mediaDecrypt(cipher, aeskey, () => true, aeskey === '')
     if (plain === undefined || plain.length === 0) { fail(`解密失败 ${cipher.length} 字节`); return }

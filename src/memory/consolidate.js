@@ -231,7 +231,10 @@ export function createConsolidator({ dsh, getConfig, log }) {
     const mins = now.getHours() * 60 + now.getMinutes()
     const runs = st.runs || {}
     const due = (cfg.memory?.distillTimes || ['16:00']).filter((t) => {
+      // 时间点必须自己校验一遍：面板/手改的配置里可能是 '25:99'、'abc'、空串。
+      // 以前直接 split 成 NaN，NaN*60 是 NaN，比较永远 false —— 表面看是「到点没跑」。
       const [hh, mm] = String(t).split(':').map(Number)
+      if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) return false
       return mins >= hh * 60 + mm && runs[t] !== today
     })
     if (!due.length) return

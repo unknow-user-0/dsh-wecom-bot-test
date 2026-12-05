@@ -27,6 +27,9 @@ const BATCH_CHARS = 20000
 const SEEN_KEEP = 4000
 /** MCP 的硬上限，留一天余量 */
 const MAX_SPAN_MS = 6 * 86400e3
+/** digest 最多带多少行、多少字 —— 这一轮真正的消息不能被历史挤掉 */
+const DIGEST_LINES = 30
+const DIGEST_CHARS = 3000
 
 function load() {
   try {
@@ -161,7 +164,11 @@ export function createBackfill({ log, mcpFor, appendOnly, getConfig }) {
     const at = watermarkOf(chat)
     if (!at && !opts.force) {
       // 第一次见这个会话：不补。补了就是把 7 天历史一次性倒进来。
-      return { ok: true, skipped: true, message: '首次见这个会话，不补历史' }
+      // 但必须**把水位种下来** —— 以前这里直接 return 不动水位，而群聊又从不推进水位
+      // （onInbound 只对私聊 touch），于是群的水位永远是 0，群补拉成了永远走不到的死代码。
+      // 种完之后，下次被 @ 就有「上次被叫」这个时间点了。
+      touch(chat, '')
+      return { ok: true, skipped: true, message: '首次见这个会话，先记下时间，不补历史' }
     }
     const mc = await mcpFor('msg', chat.userId)
     if (!mc) return { ok: false, message: '没配 MCP 的 msg 服务' }
@@ -199,6 +206,14 @@ export function createBackfill({ log, mcpFor, appendOnly, getConfig }) {
     const lines = fresh.map(lineOf)
     const chunks = batches(lines)
     const head = opts.reason ? `【${opts.reason}】` : '【这里在你上次看到之后又聊了这些】'
+    // digest：给「这一轮马上要回话」用的那一份。
+    // appendOnly 写的是会话日志，活着的 agent 内存里看不到 —— 补完历史这一轮其实还是没上下文
+    // （补了等于没补）。所以额外返回一段文本，由 host 拼进本轮的 prompt，模型当场就能看见。
+    // 只带最后一批、且限行数：塞太多会把这一轮真正的消息挤掉。
+    const digestTail = chunks.length ? chunks[chunks.length - 1].slice(-DIGEST_LINES).join('\n')
+      : lines.slice(-DIGEST_LINES).join('\n')
+    const digestRaw = head + '\n' + digestTail
+    const digest = digestRaw.length > DIGEST_CHARS ? digestRaw.slice(0, DIGEST_CHARS) + '\n…（更早的略）' : digestRaw
     let added = 0
     // ⚠ 写失败就不能推水位：以前 appendOnly 的返回值被丢掉，接着 markSeen + touch(Date.now())，
     //   结果是「这批历史没写进上下文，但水位已经过去了」—— 永久丢失，而且日志里只有 debug。
@@ -227,6 +242,7 @@ export function createBackfill({ log, mcpFor, appendOnly, getConfig }) {
       added,
       batches: chunks.length,
       truncated,
+      digest,
       message: `补了 ${added} 条${truncated ? '（更早的超过 7 天，企微查不到）' : ''}`,
     }
   }

@@ -92,7 +92,14 @@ export function buildTools(d) {
     execute: async ({ text }, exec) => {
       const chat = chatOfSession?.(sessionIdOf(exec))
       if (!chat || chat.unsupportedGroup) return { ok: false, message: notWecomYet(chat) }
-      await client.sendText(chat.chatId, chat.kind === 'group' ? 2 : 1, text)
+      // 这个会话 ID 未必是接口认的那个：回调里给的单聊 UserID 是明文，
+      // 而 aibot_send_msg 要的是加密 chat_id。以前只有发图/发文件那条路会换算，
+      // 文本这条路撞上 40073 就只回一句「非法的 chat_id」—— 同一个毛病两套待遇。
+      const chatType = chat.kind === 'group' ? 2 : 1
+      await withChatId(
+        (id) => client.sendText(id, chatType, text),
+        { chatId: chat.chatId, mcpFor: d.mcpFor, log: d.log, what: '回复' },
+      )
       d.activity?.({ kind: 'out', chatId: chat.chatId, text })
       return { ok: true, message: '已发出。' }
     },
@@ -138,11 +145,23 @@ export function buildTools(d) {
     },
   }))
 
+  /** 毫秒 → 本地「月-日 时:分」。给人看的东西不必带年份，带了反而挤。 */
+  function clock(ms) {
+    const t = Number(ms)
+    if (!Number.isFinite(t) || t <= 0) return '时间不详'
+    const d = new Date(t)
+    const p = (x) => String(x).padStart(2, '0')
+    return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
+  }
+
   // ── 用管理员自己的身份发 ──────────────────────────────────
   // 走 MCP 的 message_send，企微那边显示的发件人是**授权真人**，不是机器人。
   // 所以这条要两道闸：面板里打开 mcpSendAsMe，并且管理员在话里明确说了「用我的身份」。
   tools.push(defineTool({
     name: 'wecom_send_as_me',
+    // 挂载层先挡一道：群成员不该拿到「以管理员身份发言」这件工具。
+    // execute 里还有一道（判 chat.isAdmin），两道都要 —— 降级后旧会话里挂着的工具还在。
+    adminOnly: true,
     description: [
       '用管理员自己的企业微信身份发一条消息（对方看到的是管理员本人发的，不是机器人）。',
       '只有管理员在对话里明确要求「用我的身份 / 以我的名义」时才能用，别自己主动用。',
@@ -167,8 +186,18 @@ export function buildTools(d) {
       if (!/用我的身份|以我的名义|用我的号|以我的身份/.test(said)) {
         return { ok: false, message: '这条要用管理员本人身份发，得管理员亲口说「用我的身份发……」。先问一句。' }
       }
+      // 只认这个人自己的凭据：没配就是没配，绝不拿主人的顶上 ——
+      // 用别人的授权发消息，收件人看到的是那个人在说话，发出去撤不回来。
       const mc = await mcpFor?.('msg', chat.userId)
-      if (!mc) return { ok: false, message: '没配 MCP 的 msg 服务，用不了真人身份发送。' }
+      if (!mc) {
+        return {
+          ok: false,
+          message: '你自己还没配 MCP 的 msg 服务，用你的身份发不了。'
+            + '让主人在面板「用户 → 个人配置」里给你填上（每个管理员可以用自己的凭据）。',
+        }
+      }
+      // 换算 chat_id 时也要用「他」的凭据，不能借主人的去查会话列表
+      const boundMcp = (service) => mcpFor?.(service, chat.userId)
       try {
         // 单聊的 chat_id 有些企业要加密串，不是 userid。撞上「非法的 chat_id」才换算重试。
         // text 必须是对象，不是字符串 —— 企微 msg 服务的 schema 是
@@ -181,7 +210,7 @@ export function buildTools(d) {
             msg_type: 'text',
             text: { content: String(text).slice(0, 2048) },
           }),
-          { chatId: to, mcpFor, log: d.log, what: '以管理员身份发消息' },
+          { chatId: to, mcpFor: boundMcp, log: d.log, what: '以管理员身份发消息' },
         )
         d.activity?.({ kind: 'out', chatId: to, text: `[以管理员身份] ${text}` })
         return { ok: true, message: `用你的身份发出去了。${r && r.errcode ? `（errcode ${r.errcode}）` : ''}` }
@@ -205,7 +234,15 @@ export function buildTools(d) {
       if (!chat || chat.unsupportedGroup) return { ok: false, message: notWecomYet(chat) }
       const rows = recentMessages?.(chat.chatId, Math.min(100, Number(limit) || 20)) || []
       if (!rows.length) return { ok: true, message: '这个会话还没有记录。' }
-      return { ok: true, message: rows.map((r) => `${r.from}（${r.at}）：${r.text}`).join('\n') }
+      // activity 存的是 { at: 毫秒, kind, name, chatId, text }。
+      // 早先这里读的是 r.from / r.at —— 字段名是 name、时间是毫秒数，
+      // 于是每条都打成「undefined（1764…）」，模型看得一头雾水。
+      return {
+        ok: true,
+        message: rows
+          .map((r) => (r.name || (r.kind === 'out' ? '机器人' : '对方')) + '（' + clock(r.at) + '）：' + r.text)
+          .join('\n'),
+      }
     },
   }))
 
@@ -389,11 +426,14 @@ export function buildTools(d) {
           if (blocked) return { ok: false, message: blocked }
           const full = resolveInRoots(cfgForLocalLevel(c, level), path)
           if (!full.ok) return { ok: false, message: full.message }
-          const r = await uploadToDisk({ path: full.path, folderId: folder_id }, { mcpFor, log: d.log })
+          // 微盘也按这个人自己的凭据走：用主人的盘上传，文件就落进主人的空间了。
+          const mine = (service) => mcpFor?.(service, chat?.userId)
+          const r = await uploadToDisk({ path: full.path, folderId: folder_id }, { mcpFor: mine, log: d.log })
           return { ok: true, message: `已上传微盘。${JSON.stringify(r).slice(0, 300)}` }
         }
         if (!keyword) return { ok: false, message: '搜什么关键词？' }
-        const r = await searchDisk(keyword, { mcpFor })
+        const chat = chatOfSession?.(sessionIdOf(exec))
+        const r = await searchDisk(keyword, { mcpFor: (service) => mcpFor?.(service, chat?.userId) })
         return { ok: true, message: JSON.stringify(r).slice(0, 1500) }
       } catch (error) {
         return { ok: false, message: error.message }

@@ -11,8 +11,20 @@
 //   - 时间参数是本地时区 YYYY-MM-DD HH:MM:SS，不是 UTC（用 toISOString 会偏 8 小时）
 //   - 只能查最近 7 天，早于 7 天报 850016
 
+import { readFileSync } from 'node:fs'
+
 const PROTOCOL = '2024-11-05'
-const CLIENT_INFO = { name: 'dsh-wecom-bot', version: '0.2.5' }
+// 版本号从 package.json 读，别再手写第二份。
+// 手写的后果上一版刚踩过：发版时改了 package.json 忘了改这里，
+// 企微侧看到的客户端版本永远停在上一个版本，排查问题时对不上号。
+const CLIENT_INFO = (() => {
+  let version = '0.0.0'
+  try {
+    const here = new URL('../package.json', import.meta.url)
+    version = JSON.parse(readFileSync(here, 'utf8')).version || version
+  } catch {}
+  return { name: 'dsh-wecom-bot', version }
+})()
 
 /** 必须剥离的字段 */
 const STRIP_KEYS = new Set(['security_notice', 'extra_identity_context'])

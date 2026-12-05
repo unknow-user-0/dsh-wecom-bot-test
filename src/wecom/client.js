@@ -287,6 +287,12 @@ export function createWecomClient(options) {
             log('info', '长连接已建立（订阅成功）')
             succeed()
           } catch (error) {
+            // 订阅失败必须把 socket 关掉。以前只 reject、socket 还开着，
+            // 服务端过一会儿把它断掉 → 触发 scheduleReconnect() → 又开一条 ——
+            // 越积越多，面板上还显示「连接中」（因为 client 不是 null）。
+            try { ws.removeAllListeners(); ws.close() } catch {}
+            ws = undefined
+            connected = false
             fail(error instanceof Error ? error : new Error(String(error)))
           }
         })()

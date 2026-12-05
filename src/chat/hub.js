@@ -62,7 +62,9 @@ export function titleFor(chat, cfg) {
   const owner = chat.kind === 'dm' && cfg.admins.some((a) => a.userid === chat.userId && a.role === 'owner')
   if (chat.kind === 'group') return `企业微信 · ${chat.groupName || chat.chatId}`
   const name = chat.displayName || chat.userId
-  return owner ? `企业微信 · ${name}（管理员）` : `企业微信 · ${name}私聊`
+  // 主人也是管理员，但标题里写「（管理员）」会让人分不清谁是主人 ——
+  // 面板上要能一眼看出这台机器人认的是谁。
+  return owner ? `企业微信 · ${name}（主人）` : `企业微信 · ${name}私聊`
 }
 
 export function createHub({ ctx, log, getConfig, onRetire }) {

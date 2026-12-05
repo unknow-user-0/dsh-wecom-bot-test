@@ -108,6 +108,16 @@ export const DEFAULTS = {
     burstPerMinute: 30,    // 防刷屏：单会话每分钟条数上限（辅助计量）
   },
 
+  // ---- 入站附件体积上限 ----
+  // 企微回调只给一个下载 URL，下载是**我们**发起的，而且以前是全量读进内存
+  // （再来一份解密的明文、再压一次图 = 峰值 3 份）。群成员随手发个大视频就能
+  // 把整个 DSH 进程拖爆 —— 那不只是插件挂了，主人的桌面端也没了。
+  // 所以下载时就设上限：Content-Length 先看，逐块读的时候再数。
+  limits: {
+    inboundImageMB: 30,   // 单张入站图片
+    inboundFileMB: 100,   // 入站文件 / 视频
+  },
+
   // ---- 模型 ----
   // 后台小任务（记忆提炼）用哪个模型。留空 = 跟随 DSH 当前默认模型。
   // 空着也能跑：resolveModel() 会去问 agentDefaultModel，所以开源用户不填也能用。
@@ -301,7 +311,10 @@ function normalize(c) {
   if (typeof c.merge.placeholderImageOn !== 'boolean') c.merge.placeholderImageOn = true
   c.quota.globalDailyTokens = num(c.quota.globalDailyTokens, 0, 1e12, 50_000_000)
   c.quota.perChatDailyTokens = num(c.quota.perChatDailyTokens, 0, 1e12, 5_000_000)
-  c.quota.burstPerMinute = num(c.quota.burstPerMinute, 1, 1000, 30)
+  c.quota.burstPerMinute = num(c.quota.burstPerMinute, 5, 600, 30)
+  c.limits = c.limits && typeof c.limits === 'object' ? c.limits : {}
+  c.limits.inboundImageMB = num(c.limits.inboundImageMB, 1, 500, 30)
+  c.limits.inboundFileMB = num(c.limits.inboundFileMB, 1, 2000, 100)
 
   // 记忆整理：时间点必须是 HH:MM，写错的时间点会让「到点就跑」永远不触发
   if (typeof c.memory.autoDistill !== 'boolean') c.memory.autoDistill = true

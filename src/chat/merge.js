@@ -112,5 +112,10 @@ export function createMerger({ log, onFlush, onPlaceholder }) {
     pending.delete(key)
   }
 
-  return { push, flush, flushAll, cancel, pendingCount: () => pending.size }
+  /** 把攒着的全都丢掉（断开/停用时要有个交代，不能让它们静静烂在内存里） */
+  function cancelAll() {
+    for (const key of [...pending.keys()]) cancel(key)
+  }
+
+  return { push, flush, flushAll, cancel, cancelAll, pendingCount: () => pending.size }
 }

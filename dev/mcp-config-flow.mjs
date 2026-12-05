@@ -131,7 +131,8 @@ console.log('\n【5】新机器真·从零：凭据库里什么都没有')
   await host.callRoute('/wecom-bot/api/admin/add', { userid: 'lisi', name: '李四' })
   const t = await host.callRoute('/wecom-bot/api/mcp/test', { userid: 'lisi', service: 'msg' })
   console.log('    /mcp/test =', JSON.stringify(t))
-  ok(t?.ok === false && t?.message === '还没配这个服务', '没配就该说没配', JSON.stringify(t))
+  // 按人测：拿别人的凭据测出「通了」是最坑的一种假通过，所以要指名道姓地说他没配。
+  ok(t?.ok === false && /lisi/.test(t?.message || '') && /还没配/.test(t?.message || ''), '没配就该说没配（而且要说是谁没配）', JSON.stringify(t))
   dispose()
 }
 

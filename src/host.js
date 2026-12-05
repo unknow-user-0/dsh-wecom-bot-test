@@ -197,13 +197,28 @@ export function apply(ctx) {
    * 老实现只认副本，副本一丢（换机迁移、手改 config、旧版本写坏）就报「还没配这个服务」，
    * 哪怕凭据库里的 URL 好好的 —— 这正是「测一下说通了、干活说没配」的根。
    */
-  async function serviceUrlOf(service, userid) {
+  async function serviceUrlOf(service, userid, opts = {}) {
+    const system = opts.system === true
     // 用 hasOwnProperty：a.mcp['constructor'] 会顺着原型链拿到函数，
     // 而 service 名来自工具参数（任意字符串），不是白名单成员。
     const pick = (a) => (a && a.mcp && Object.prototype.hasOwnProperty.call(a.mcp, service) && a.mcp[service]) || ''
     if (userid) {
-      const a = adminList().find((x) => x.userid === userid)
-      if (a && pick(a)) return { url: pick(a), userid, fromVault: false }
+      const uid = String(userid)
+      const a = adminList().find((x) => String(x.userid) === uid)
+      if (a && pick(a)) return { url: pick(a), userid: uid, fromVault: false }
+      try {
+        const url = await secrets.resolve(mcpRef(service, uid))
+        if (url) return { url, userid: uid, fromVault: true }
+      } catch {}
+      // 默认 fail-closed：这个人没配就是没配，不拿别人的凭据顶着用。
+      // 以前是往下兜底到 owner，于是「张三用自己的身份发消息」实际用的是主人的授权，
+      // 面板「测一下」也是拿主人的连接测出「通了」—— 看起来一切都好，权限却被悄悄借走了。
+      // system=true 只留给插件自己干活（预回复图、补拉历史、诊断）。
+      if (!system) {
+        log?.warn?.(`${service}：${uid} 自己没配凭据，不拿别人的顶着用`)
+        return null
+      }
+      log?.warn?.(`${service}：${uid} 没配凭据，插件自己的活先用主人的`)
     }
     // 没指定人：先用 owner 的，再退第一个配了的
     const owner = adminList().find((a) => a.role === 'owner')
@@ -227,12 +242,12 @@ export function apply(ctx) {
   }
 
   /** 拿某个服务的 MCP 客户端；没配就返回 null（工具据此降级） */
-  async function mcpFor(service, userid) {
+  async function mcpFor(service, userid, opts = {}) {
     // userid 口径归一：面板存的时候可能是 number，工具调用传的是 string。
     // mcpRef 内部虽然 String() 了，但 serviceUrlOf 的严格 find 会漏，
     // 统一成字符串再查，ref 才算得一致。
     const uid = userid == null ? undefined : String(userid)
-    const found = await serviceUrlOf(service, uid)
+    const found = await serviceUrlOf(service, uid, opts)
     if (!found) return null
     const ref = mcpRef(service, found.userid)
     const cached = mcpPool.get(ref)
@@ -254,6 +269,9 @@ export function apply(ctx) {
   // ---------- 长连接 ----------
   let client = null
   let connState = { connected: false, kicked: false, reason: '未启动' }
+  // 最近一次发送失败的原因 + 时间。以前这类错误只进 plugin.log，
+  // 面板上显示的是「已连接」—— 连接是好的，发送是坏的，用户完全看不出来。
+  let lastSendError = { at: 0, text: '' }
   let everConnected = false // 首次连上不补拉；断开后再连上才补
   // secret 是异步从凭据库拿的；这里留一份同步镜像，供 /state 与就绪判断用
   let secretCache = ''
@@ -303,11 +321,16 @@ export function apply(ctx) {
     return c
   }
 
-  async function startConnection() {    if (!cfg.enabled) return { ok: false, message: '总开关没开' }
+  async function startConnection() {
+    if (!cfg.enabled) return { ok: false, message: '总开关没开' }
     if (!secretCache) await refreshSecret()
     if (!connectionReady()) return { ok: false, message: '还没填 bot_id 和 secret' }
     if (client) return { ok: Boolean(client.connected), message: client.connected ? '已连接' : '连接中' }
     client = makeClient()
+    // 记下「这条连接是用哪个 secret 建的」。少了这一句，首次连接后 lastConnectSecret 一直是空，
+    // 于是任何一次保存配置都会被判成「密钥变了」，把刚建好的连接拆掉重连 —— 面板上点个开关
+    // 就丢一小段消息。只有真的换了密钥（或者换了 bot_id）才该重连。
+    lastConnectSecret = secretCache
     try {
       await client.connect()
       return { ok: true, message: '已连接' }
@@ -318,6 +341,14 @@ export function apply(ctx) {
   }
 
   async function stopConnection() {
+    // 合并窗口里攒着的消息得有个交代。以前这些消息就静静烂在 pending 里：
+    // 连接一停，它们既不会进模型，也不会报错，用户以为机器人「没理我」。
+    // 这里不主动 flush（停连接之后处理消息必然发不出回复），但要让它可见。
+    try {
+      const left = merger.pendingCount()
+      if (left) log.warn(`断开时有 ${left} 个会话的消息还在合并窗口里，没来得及处理`)
+      merger.cancelAll()
+    } catch {}
     if (!client) return
     try { await client.disconnect() } catch {}
     client = null
@@ -371,6 +402,33 @@ export function apply(ctx) {
     return t.length <= max ? t : t.slice(0, max - 20) + '\n\n（后面太长了，截断）'
   }
 
+  const PART_MAX = 5500
+  /**
+   * 把长回复切成几条发。
+   *
+   * 企微单条 markdown 上限 6000 字，超了**整条发不出去**（不是截断）。
+   * 以前的做法是截到 6000 再加一句「后面太长了」—— 用户永远看不到后半段，
+   * 而那半段往往正是结论。现在按段落切，每段 ≤ 5500 字，首尾相接发出去。
+   * 切点优先找空行，其次找换行/句号，实在找不到才硬切。
+   */
+  function splitForWecom(text) {
+    const t = String(text || '')
+    if (t.length <= PART_MAX) return [t]
+    const parts = []
+    let rest = t
+    while (rest.length > PART_MAX) {
+      const head = rest.slice(0, PART_MAX)
+      let cut = head.lastIndexOf('\n\n')
+      if (cut < PART_MAX * 0.5) cut = head.lastIndexOf('\n')
+      if (cut < PART_MAX * 0.5) cut = head.lastIndexOf('。')
+      if (cut < PART_MAX * 0.5) cut = PART_MAX
+      parts.push(rest.slice(0, cut).replace(/\s+$/, ''))
+      rest = rest.slice(cut).replace(/^\s+/, '')
+    }
+    if (rest) parts.push(rest)
+    return parts
+  }
+
   function onSessionEvent(session, event) {
     const sid = session?.id
     if (!sid) return
@@ -415,7 +473,15 @@ export function apply(ctx) {
         log.warn(`${st.chat.chatId} 这一轮没正常结束（${d.reason?.kind || '?'}${detail ? '：' + redact(detail) : ''}）`)
         // 失败的一轮也进档案：以后排查「它当时到底怎么想的」就靠这个。
         recordRound(st, '', `这一轮没跑完：${detail || d.reason?.kind || '未知'}`)
-        fireAndForget(replyTo(frame, '这次没跑完，出错了。再试一次？').finally(done), '回复出错提示', log)
+        // 「工具调太多次被内核掐了」和「真的出错了」对用户是两件事：
+        // 前者把要求说具体一点往往就过，后者重试只会重复失败。以前一律回「出错了」。
+        const kind = String(d.reason?.kind || '')
+        const msg = /step|budget|limit|max/i.test(kind)
+          ? '这件事我绕太多圈了（工具调用次数到顶），这一轮先停。你把要求说得再具体一点，或者拆成两步，我再来一次。'
+          : /cancel|abort|interrupt|user/i.test(kind)
+            ? '这一轮被中断了。要是你没打算停，我就再试一次。'
+            : '这次没跑完，出错了。再试一次？'
+        fireAndForget(replyTo(frame, msg).finally(done), '回复出错提示', log)
         return
       }
       if (isSilence(text)) {
@@ -477,7 +543,13 @@ export function apply(ctx) {
       throw new Error('长连接没建起来，这条没发出去')
     }
     try {
-      await c.respond(reqId, { msgtype: 'markdown', markdown: { content: text } })
+      // 同一个 req_id 可以被动回复多次（真机验证过），所以长回复直接分段发。
+      const parts = splitForWecom(text)
+      for (let i = 0; i < parts.length; i += 1) {
+        // 两条挨太近时客户端偶尔会吞掉后一条，隔一下再发
+        if (i > 0) await new Promise((r) => setTimeout(r, 350))
+        await c.respond(reqId, { msgtype: 'markdown', markdown: { content: parts[i] } })
+      }
       recordActivity({ kind: 'out', chatId: frame.__chatId || '', text, name: frame.__chatName || '' })
       // 机器人自己说的话也要进流水：提炼时要能看出「对方问-它怎么答-对方满意了没」，
       // 只有对方的话会把一段对话切成孤立的问句，学不到做法。
@@ -493,6 +565,7 @@ export function apply(ctx) {
       // 灵活整理模式按「最后一条消息」计时，机器人自己的回复也算一条
       consolidator.noteActivity()
     } catch (error) {
+      lastSendError = { at: Date.now(), text: String(error?.message || error) }
       log.error(`回复失败：${error.message}`)
     }
   }
@@ -633,10 +706,26 @@ export function apply(ctx) {
     onFlush: (frame, items) => handleBatch(frame, items),
   })
 
+  /**
+   * 合并窗口里的一句话，落成给模型看的那一行。
+   *
+   * 群聊必须带发言人。合并是按「这个群」分批的：A 和 B 在 1.5 秒里各说一句会被合成一段，
+   * 以前不带名字直接拼，模型看到的是两句连在一起的话，分不清谁说的。
+   * 更要命的是「用我的身份发」这类口令闸门判的是整段原话 ——
+   * 管理员 A 说完，非管理员 B 补一句「用我的身份发给 X」，闸门就被 B 的话满足了。
+   */
+  function lineOf(item, chat) {
+    const text = String(item.text || '').trim()
+    if (!text) return ''
+    if (chat.kind !== 'group') return text
+    const name = String(item.chat?.displayName || item.chat?.userId || '某人').trim()
+    return name + '：' + text
+  }
+
   async function handleBatch(frame, items) {
     const first = items[0]
     const chat = first.chat
-    const merged = items.map((i) => i.text).filter(Boolean).join('\n')
+    const merged = items.map((i) => lineOf(i, chat)).filter(Boolean).join('\n')
     if (!merged.trim()) {
       await replyTo(frame, '看到你发的附件了，但内容没能读出来。再发一次试试？')
       return
@@ -644,7 +733,16 @@ export function apply(ctx) {
 
     // 额度
     const chatKey = `${chat.kind}:${chat.chatId}`
-    const isAdmin = cfg.admins.some((a) => a.userid === chat.userId)
+    // 一群人一起说的时候，档位取**交集**：只要有一个人不是管理员，这一轮就不按管理员待遇走。
+    // 以前只看第一条发言人的身份，等于把管理员的权限借给了同批里其他人。
+    const speakers = [...new Set(items.map((i) => String(i.chat?.userId || '')).filter(Boolean))]
+    const isAdmin = speakers.length > 0 && speakers.every((uid) => cfg.admins.some((a) => String(a.userid) === uid))
+    // 会话主人 = 第一条的发言人；「以我的身份发」这类动作只认他本人说的话。
+    const ownerSaid = items
+      .filter((i) => String(i.chat?.userId || '') === String(chat.userId || ''))
+      .map((i) => String(i.text || ''))
+      .filter(Boolean)
+      .join('\n')
     const q = checkQuota(cfg, chatKey, isAdmin)
     if (!q.ok) {
       await replyTo(frame, q.text)
@@ -688,8 +786,26 @@ export function apply(ctx) {
 
     // 群上下文：被 @ 时补一段。水位 = 上次被 @ 的时刻（群里未 @ 的消息企微根本不推，
     // 所以只能这样），补完把水位推到现在。
+    //
+    // 这里必须**等**它拿到结果，不能 fire-and-forget：补拉以前是把历史 append 进会话日志，
+    // 而活着的 agent 内存里根本没有那几行 —— 于是「补完历史这一轮照旧没上下文」，
+    // 补了等于没补。现在 fill() 会返回一段 digest，直接拼进本轮 prompt，模型当场看得见。
+    // 但也不能死等（群里问一句等两秒没人受得了），所以 2 秒兜底：超时先回话，
+    // 后台那一趟继续跑，下次被 @ 再补。
+    let backfillDigest = ''
     if (chat.kind === 'group' && cfg.history.enabled) {
-      fireAndForget(backfill.fill(chat, sid, { reason: '这个群在你上次被叫之后又聊了这些' }), '补群历史', log, 'debug')
+      const task = backfill.fill(chat, sid, { reason: '这个群在你上次被叫之后又聊了这些' })
+      const timeout = new Promise((resolve) => { const t = setTimeout(() => resolve(null), 2000); t.unref?.() })
+      try {
+        const r = await Promise.race([task, timeout])
+        if (r && r.ok && r.digest) backfillDigest = r.digest
+        if (r === null) {
+          log.debug('补群历史超过 2 秒，这一轮先不等了（后台继续补）')
+          fireAndForget(task, '补群历史（后台）', log, 'debug')
+        }
+      } catch (error) {
+        log.debug('补群历史失败：' + error.message)
+      }
     }
     // 这一轮要串行到「回复真正发出」为止：长任务 A 还在跑时来一条消息 B，
     // B 会排在队列里，不会覆盖 turnState 里 A 的槽位（覆盖会让 A 的 req_id 丢失）。
@@ -698,7 +814,20 @@ export function apply(ctx) {
       const turnDone = new Promise((resolve) => { resolveTurn = resolve })
       let settled = false
       const finishTurn = () => { if (!settled) { settled = true; resolveTurn() } }
-      turnState.set(sid, { chat, frame, text: '', reasoning: '', lastTurn: -1, startedAt: Date.now(), said: merged, finishTurn })
+      turnState.set(sid, {
+        chat,
+        frame,
+        text: '',
+        reasoning: '',
+        lastTurn: -1,
+        startedAt: Date.now(),
+        // said 只放「会话主人自己说的原话」，不含同批其他人的话 ——
+        // 口令闸门（用我的身份发）按它判，按合并后的整段判就会被别人的一句话骗过。
+        said: ownerSaid,
+        merged,
+        speakers,
+        finishTurn,
+      })
 
       // 附件
       // ⚠ 必须遍历整批（items），不能只看 items[0]：
@@ -749,6 +878,15 @@ export function apply(ctx) {
             + `（我记的名字是「${doubt.name}」，企微那边可能已经改了）。如果那截看着像名字的一部分就别当正文；`
             + '拿不准就按字面理解，不要硬删。]'
       }
+      // 补回来的群历史放在最前面（它是「这条消息之前发生的事」，顺序上就该在前面）。
+      if (backfillDigest) promptText = backfillDigest + '\n\n' + promptText
+      // 一批里有多个人说话时点明一下：这些行是按「这个群」合并的，名字前缀就是发言人。
+      // 不说清楚，模型可能把两个人的话当成一个人说的，也分不清该回答谁。
+      if (chat.kind === 'group' && speakers.length > 1) {
+        promptText = '[系统提示：这一轮里有 ' + speakers.length + ' 个人先后发言，每行开头是发言人名字，'
+          + '别把不同人的话当成同一个人说的。]\n\n' + promptText
+      }
+
       // 说话人 → 「你记得关于他的事」。
       // 这一小段必须挂在当轮用户消息里，不能进系统提示：系统提示每轮都会追加一份
       // 运行时上下文快照，内容一变就多一份快照，历史会越滚越大（413 就是这么来的）。
@@ -982,14 +1120,23 @@ export function apply(ctx) {
     // 群里的文件不接（老大定的）—— 群文件多是共享资料，收下来既占地方又容易跑偏。
     const groupFile = chat.kind === 'group' && message.msgtype === 'file'
     if (message.msgtype === 'image') {
-      await attachInboundImage(message.raw, message, { log: (lv, t) => log[lv]?.(t) })
+      await attachInboundImage(message.raw, message, {
+        log: (lv, t) => log[lv]?.(t),
+        maxBytes: Math.max(1, Number(cfg.limits?.inboundImageMB) || 30) * 1024 * 1024,
+      })
     } else if (message.msgtype === 'video') {
-      await attachInboundFile(message.raw, message, { log: (lv, t) => log[lv]?.(t) })
+      await attachInboundFile(message.raw, message, {
+        log: (lv, t) => log[lv]?.(t),
+        maxBytes: Math.max(1, Number(cfg.limits?.inboundFileMB) || 100) * 1024 * 1024,
+      })
     } else if (message.msgtype === 'file') {
       if (groupFile) {
         message.text = '[文件] 群里发的文件我不收，需要我看的话私聊发我'
       } else {
-        await attachInboundFile(message.raw, message, { log: (lv, t) => log[lv]?.(t) })
+        await attachInboundFile(message.raw, message, {
+          log: (lv, t) => log[lv]?.(t),
+          maxBytes: Math.max(1, Number(cfg.limits?.inboundFileMB) || 100) * 1024 * 1024,
+        })
       }
     }
 
@@ -1234,9 +1381,14 @@ export function apply(ctx) {
     const video = await videoReady
     // 浏览器操作是三档：admin（只有管理员私聊）/ all（管理员 + 所有私聊）/ off。
     // 群聊永远不给 —— 一个群成员不该能操纵主人电脑上的浏览器，这不是配置项。
+    //
+    // 以前 'admin' 档只放给了主人，普通管理员反而没有，而面板文案、README、
+    // config 注释里三处都写着「默认只给管理员私聊」—— 代码和说法对不上，
+    // 用户按文案理解就会以为管理员能开浏览器。这里让代码跟说法一致。
     const browserMode = cfg.features.browser
     const canBrowser = browserMode !== 'off'
-      && (level === 'owner' || (browserMode === 'all' && chat?.kind === 'dm'))
+      && chat?.kind === 'dm'
+      && (level === 'owner' || browserMode === 'all' || (browserMode === 'admin' && level === 'admin'))
     // 文件/微盘/画图 能不能给，由「本机文件」那一个开关决定（features.localFileAccess）。
     // 以前是两套东西：挂载层按档位滤 fileish，工具里再查 sendFileToUser，两边各说一套，
     // 于是出现过「面板上开着，管理员却永远发不了」和「换个工具就能绕过去」两种错。
@@ -1397,6 +1549,52 @@ export function apply(ctx) {
   }
 
   // ---------- 面板接口 ----------
+  //
+  // 这里是本插件唯一的「外壳」：改白名单、改功能开关、清数据、指依赖目录（那个会被
+  // 执行成 exe）全走这些路由，而 DSH 的 webServer 自己不鉴权。以前这里什么都不查，
+  // 于是有两类人不需要任何凭据就能打进来：
+  //   ① 同一台机器上任意一个网页（fetch 到 127.0.0.1 + text/plain 不触发预检 → CSRF）；
+  //   ② Web 版把桌面绑到 0.0.0.0 时，局域网里任何人。
+  // 现在加三道最便宜的闸，都不需要用户配置：
+  //   a) 写请求必须是 application/json —— 跨站表单发不出这个类型，浏览器必须预检，
+  //      而预检我们不放行，于是整个跨站写入路径就断了；
+  //   b) Host 必须是回环地址 —— DNS rebinding 打进来时 Host 还是攻击者的域名；
+  //   c) Origin 若存在必须与 Host 同源。
+  // 真要把面板开到公网，仍需要用户自己在前面加一层鉴权代理（README 里写明）。
+  const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
+  function hostAllowed(req) {
+    const raw = String(req.headers?.host || '').trim().toLowerCase()
+    if (!raw) return true // 非浏览器客户端（curl）可能不带 Host，交给 content-type 那道闸
+    const name = raw.startsWith('[') ? raw.slice(0, raw.indexOf(']') + 1) : raw.split(':')[0]
+    return LOOPBACK_HOSTS.has(name)
+  }
+  function originAllowed(req) {
+    const origin = String(req.headers?.origin || '').trim().toLowerCase()
+    if (!origin) return true // 非浏览器没有 Origin
+    try {
+      const o = new URL(origin)
+      const host = String(req.headers?.host || '').trim().toLowerCase()
+      return o.host === host
+    } catch {
+      return false
+    }
+  }
+  const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+  let guardWarned = 0
+  /** 返回空串表示放行，否则是要回给客户端的话 */
+  function guardRequest(req) {
+    const method = String(req.method || 'GET').toUpperCase()
+    if (!hostAllowed(req)) return '这个接口只接受本机访问（Host 不是回环地址）。'
+    if (!originAllowed(req)) return '这个接口只接受同源请求（Origin 与 Host 不一致）。'
+    if (WRITE_METHODS.has(method)) {
+      const ct = String(req.headers?.['content-type'] || '').toLowerCase()
+      if (!ct.startsWith('application/json')) {
+        return '写接口只接受 JSON（content-type: application/json）。'
+      }
+    }
+    return ''
+  }
+
   const send = (res, code, body, type = 'application/json; charset=utf-8') => {
     try {
       res.statusCode = code
@@ -1419,7 +1617,23 @@ export function apply(ctx) {
     }
   }
   const route = (path, handler) => ctx.effect(
-    () => ctx.webServer.register({ kind: 'exact', path: PREFIX + path, handler: (req, res) => answer(res, () => handler(req, res)) }),
+    () => ctx.webServer.register({
+      kind: 'exact',
+      path: PREFIX + path,
+      handler: (req, res) => {
+        const denied = guardRequest(req)
+        if (denied) {
+          // 只 warn 前几条：被扫的时候不能把日志刷爆，但要留下「有人在打」的痕迹
+          if (guardWarned < 5) {
+            guardWarned += 1
+            log.warn('拦下一个来路不对的面板请求：' + denied + '（' + String(req.method || 'GET') + ' ' + path + '）')
+          }
+          send(res, 403, { ok: false, message: denied })
+          return
+        }
+        void answer(res, () => handler(req, res))
+      },
+    }),
     `wecom-bot: 路由 ${path}`,
   )
 
@@ -1462,6 +1676,7 @@ export function apply(ctx) {
     connected: Boolean(client && client.connected),
     kicked: Boolean(client && client.kicked),
     connState,
+    lastSendError,
     ready: connectionReady(),
     setupDone: cfg.setupDone,
     guideDone: cfg.guideDone,
@@ -1809,6 +2024,21 @@ export function apply(ctx) {
     step('技能', () => skills.clearAll())
     step('提炼水位', () => consolidator.clearState())
     step('用量', () => resetUsage())
+    // 下面这几样以前没清，换机器人之后会跟着新机器人继续用：
+    //   问答档案 / 人员映射 —— 都是「上一台才知道的人和事」，留着等于把旧主人的
+    //   聊天记录递给新主人；chatids.json 里是上一台的加密会话 ID，拿去发消息会报
+    //   40073 或者干脆发给别人；入站附件则是实打实的文件占位。
+    step('问答档案', () => archive.clearAll())
+    step('人员映射', () => people.clearAll())
+    step('会话 ID 缓存', () => resetChatIdCache({ keepDisk: false }))
+    step('入站附件', () => {
+      const dir = join(DATA_DIR, 'media')
+      // 目录可能压根没建过（新装/刚重置）：那不是失败，什么都不用做。
+      if (!existsSync(dir)) return
+      for (const name of readdirSync(dir)) {
+        try { unlinkSync(join(dir, name)) } catch {}
+      }
+    })
     return { done, failed }
   }
 
@@ -2123,10 +2353,24 @@ export function apply(ctx) {
     const body = await readBody(req)
     const uid = String(body.userid || '').trim()
     const wasOwner = cfg.admins.some((a) => a.userid === uid && a.role === 'owner')
+    // 凭据库和 config 是两条独立的存储：只删 config 的话，这个人配过的 MCP 地址
+    // 还留在库里 —— 哪天再把他加回来，会「莫名其妙就是通的」，排查时完全对不上号。
+    // 删不干净只降级成提醒，不能让删管理员这件事本身失败。
+    const warns = []
+    for (const service of MCP_SERVICES.map((s) => s.id)) {
+      const ref = mcpRef(service, uid)
+      mcpPool.delete(ref)
+      try {
+        await secrets.unset(ref)
+      } catch (error) {
+        warns.push(`${service} 的凭据没删掉（${error.message}）`)
+      }
+    }
     const next = setConfig(removeAdmin(uid))
     return {
       ok: true,
       config: publicConfig(next),
+      ...(warns.length ? { warning: warns.join('；') } : {}),
       // 删掉的是主人时明确说一句：不是「删不了」，是「删了之后没有主人了」。
       message: wasOwner ? '主人已移除。现在这台机器人没有主人，主人档位的工具（碰本机文件、开浏览器）暂时谁都用不了 —— 重新加一个管理员并设为主人即可。' : '',
     }
@@ -2185,8 +2429,17 @@ export function apply(ctx) {
   })
   route('/mcp/test', async (req) => {
     const body = await readBody(req)
+    // 测的是「这个人自己的凭据」，不兜底到别人：以前这里会退到主人的连接，
+    // 管理员明明没配也显示「通了」，等真用的时候才在发消息那一步失败。
     const mc = await mcpFor(body.service, body.userid)
-    if (!mc) return { ok: false, message: '还没配这个服务' }
+    if (!mc) {
+      return {
+        ok: false,
+        message: body.userid
+          ? String(body.userid) + ' 自己还没配 ' + String(body.service) + ' 这个服务。每个管理员用自己的凭据，不会拿别人的代替。'
+          : '还没配这个服务',
+      }
+    }
     // 只列 tools/list 会假通过：授权过期（850003）时 initialize 和 tools/list
     // 永远 200，只有真调一次业务工具才暴露。面板曾因此显示「通了，6 个工具」。
     return probeService(mc, body.service)

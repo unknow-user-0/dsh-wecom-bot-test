@@ -126,10 +126,9 @@ function backupCorrupt(file) {
 
 function loadShard(file) {
   if (shards.has(file)) return shards.get(file)
-  const key = file === SHARED ? '' : ''
-  const d = file === SHARED
-    ? readJson(file, emptyShard())
-    : readJson(file, emptyShard(key))
+  // 这里原来有个 `file === SHARED ? '' : ''` 的死代码：两个分支一样，
+  // 看起来像在算「这个分片属于谁」，其实什么都没算。真正的 owner 由 safeName 编码进文件名。
+  const d = readJson(file, emptyShard())
   if (!Array.isArray(d.recallLog)) d.recallLog = []
   shards.set(file, d)
   return d

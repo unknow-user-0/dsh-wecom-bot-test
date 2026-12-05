@@ -107,7 +107,8 @@ export async function diagnoseChatId({ cfg, mcpFor, log: logRaw } = {}) {
 
   let sessions = []
   try {
-    const mc = await mcpFor?.('msg', ownerId)
+    // 诊断本来就是主人点的，允许退回主人凭据（system）
+    const mc = await mcpFor?.('msg', ownerId, { system: true })
     if (!mc) {
       add('err', 'msg 服务拿不到', '配置里写着地址，但插件取不到客户端 —— 看「日志」里有没有 850003 之类的错误。')
       return { ok: true, at, level: 'err', checks, lines, data }

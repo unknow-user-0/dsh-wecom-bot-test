@@ -193,7 +193,12 @@ export function createPlaceholder({ getConfig, getClient, mcpFor, log: logRaw, c
     if (cached && cached.mediaId) parts.push(`media_id 有缓存（${cached.mediaId.slice(0, 12)}…）`)
     let upload = '未知'
     try {
-      const ready = await Promise.resolve(mcpFor?.('disk') || mcpFor?.('mail') || mcpFor?.('doc'))
+      // mcpFor 是 async，返回的一定是 Promise —— Promise 永远为真，
+      // 「a || b || c」只会拿到第一个 Promise 就短路，另外两个根本没试。
+      // 结果是这条诊断永远说「有上传通道」，哪怕三个服务一个都没配。
+      const ready = (await Promise.resolve(mcpFor?.('disk')))
+        || (await Promise.resolve(mcpFor?.('mail')))
+        || (await Promise.resolve(mcpFor?.('doc')))
       upload = ready ? '有 disc/mail/doc 之一' : '没配 disc/mail/doc 任一服务'
     } catch (e) {
       upload = `查上传通道时出错：${e?.message || e}`
