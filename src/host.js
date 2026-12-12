@@ -39,6 +39,7 @@ import { createPlaceholder } from './chat/placeholder.js'
 import { createBackfill } from './chat/backfill.js'
 import { normalizeInbound, attachInboundImage, attachInboundFile } from './chat/inbound.js'
 import { KERNEL_IMAGE_MIMES } from './wecom/media.js'
+import { sendLocalFile } from './wecom/outbound.js'
 import { listPersonas, readPersona, savePersona, deletePersona, createPersona, personaText, rulesText, clearUserPersonas } from './persona/personas.js'
 import * as memory from './memory/store.js'
 import * as archive from './memory/archive.js'
@@ -1309,6 +1310,8 @@ export function apply(ctx) {
     lastText: (sid) => turnState.get(sid)?.said || '',
     people,
     log: logger.child('local'),
+    // 超过 768 KB 的文件走长连接分片上传，要用插件自己那条连接（不能另开，会互踢）
+    getWecom: () => client,
   })
 
   // 看视频：所有档位都能看（只是读文件/抽帧，不碰本机别的东西）。
@@ -1691,6 +1694,8 @@ export function apply(ctx) {
     // 本地文件那几档：面板要能一眼看出「我列的目录到底存不存在」。
     // 目录不在了（盘没挂、路径打错）时界面上仍然有那一行，
     // 但管理员发文件会一直失败 —— 这种「配了却不生效」最难自己查。
+    // 面板「发个文件试试」要有个默认收件人：主人自己的私聊
+    ownerId: cfg.admins.find((a) => a.role === 'owner')?.userid || '',
     localFiles: localFsState(cfg),
     localRoots: rootsOf(cfg).map((root) => describeRoot(root)),
   }))
@@ -2544,6 +2549,28 @@ export function apply(ctx) {
     try {
       await client.sendText(String(body.chatId), body.kind === 'group' ? 2 : 1, String(body.text || '测试消息'))
       return { ok: true }
+    } catch (error) {
+      return { ok: false, message: error.message }
+    }
+  })
+  // 面板「一发试试」用：用插件自己的连接把一个本地文件发到指定会话，走和工具同一条路。
+  //
+  // 这条路**故意不查本地文件白名单**：它的用途就是「明明允许了目录、文件却发不出去」时
+  // 单独验证发送链路本身。查白名单会把两种失败混在一起，反而更难查。
+  // 能承受这个宽松，是因为它比工具多三道门：必须是回环 Host（guardRequest）、
+  // Origin 若存在必须同源、写请求必须是 JSON —— 也就是「只有本机面板能打到」。
+  route('/test-send-file', async (req) => {
+    const body = await readBody(req)
+    if (!client || !client.connected) return { ok: false, message: '长连接没连上' }
+    if (!body.chatId) return { ok: false, message: '要发给谁？' }
+    const p = String(body.path || '')
+    if (!isAbsolute(p)) return { ok: false, message: '要填文件的完整路径' }
+    try {
+      const r = await sendLocalFile(
+        { path: p, chatId: String(body.chatId), chatType: body.kind === 'group' ? 2 : 1 },
+        { mcpFor, log: logger.child('local'), wecom: client },
+      )
+      return { ok: true, bytes: r.bytes, fileName: r.fileName, via: r.via || 'mcp' }
     } catch (error) {
       return { ok: false, message: error.message }
     }

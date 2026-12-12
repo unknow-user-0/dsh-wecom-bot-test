@@ -86,13 +86,43 @@ function saveIds(ids) {
   }
 }
 
+/**
+ * 这个会话 id 现在记在谁名下（跳过 exceptPlain 自己）。
+ *
+ * 为什么要有这条（2026-12-12 真机踩的）：一个 chat_id 就是一个单聊会话，
+ * 只可能属于一个人。表里出现「两个 userid 指向同一个 chat_id」，必然是锚定算错了 ——
+ * 现场是「铁子 → 祖银的会话」，于是铁子发文件全进了祖银的聊天窗口，
+ * 而接口返回成功，从头到尾没有报错。
+ *
+ * 时间锚定只能保证「最近」，保证不了「就是这个人」；名字也不能拿来猜
+ * （见文件开头「绝不按名字猜」）。所以必须再加一道与时间无关的硬约束：
+ * 已经属于别人的会话，不能再算给第二个人。
+ */
+function ownerOf(real, exceptPlain = '') {
+  const key = String(real || '')
+  if (!key) return ''
+  for (const [plain, value] of cache) {
+    if (value === key && plain !== exceptPlain) return plain
+  }
+  return ''
+}
+
 function rememberId(plain, real) {
-  if (!plain || !real) return
+  if (!plain || !real) return false
+  const owner = ownerOf(real, plain)
+  if (owner) {
+    idWarn(
+      `会话 ID 换算：${real} 已经记在 ${owner} 名下，不能再记给 ${plain}` +
+      '（一个单聊会话不可能属于两个人，这次多半是时间锚定算串了）。这次不记，也不往那个会话发。',
+    )
+    return false
+  }
   cache.set(plain, real)
   const ids = loadIds()
-  if (ids[plain] === real) return
+  if (ids[plain] === real) return true
   ids[plain] = real
   saveIds(ids)
+  return true
 }
 
 /**
@@ -132,6 +162,29 @@ function forgetById(real) {
 export function hydrateChatIds({ log: logRaw } = {}) {
   idWarn = (text) => asLog(logRaw)('warn', text)
   const ids = loadIds()
+
+  // 先自检「一个会话被记给了多个人」。这种表必须清掉重算：
+  // 留着任何一条都是猜，而猜错的后果是把消息发到别人那里（2026-12-12 真机现场）。
+  const byChat = new Map()
+  for (const [k, v] of Object.entries(ids)) {
+    if (!k || !v || k === v) continue
+    const arr = byChat.get(v) || []
+    arr.push(k)
+    byChat.set(v, arr)
+  }
+  let dropped = 0
+  for (const [chat, plains] of byChat) {
+    if (plains.length < 2) continue
+    for (const k of plains) delete ids[k]
+    dropped += plains.length
+    asLog(logRaw)(
+      'warn',
+      `会话 ID 换算表里 ${plains.join('、')} 指向同一个会话 ${chat} —— 一个单聊不可能属于两个人，` +
+      `这几条已清掉，等他们各自再发一条消息时重新算（宁可暂时发不出去，也不能发错人）。`,
+    )
+  }
+  if (dropped) saveIds(ids)
+
   let n = 0
   for (const [k, v] of Object.entries(ids)) {
     if (!k || !v || k === v) continue
@@ -271,15 +324,25 @@ export async function anchorChatId({ plain, at, mcpFor, log: logRaw } = {}) {
   const singles = sessions.filter((s) => String(s?.chat_type || '') === 'single')
 
   const cand = []
+  const takenBy = []
   for (const s of singles) {
     const id = String(s?.chat_id || '').trim()
     const ts = localTime(s?.last_msg_time)
     if (!id || !Number.isFinite(ts)) continue
+    // 这个会话已经记在别人名下 → 不可能是他。跳过，宁可算不出来也不发错人。
+    const taken = ownerOf(id, key)
+    if (taken) {
+      takenBy.push(`${id}（属于 ${taken}）`)
+      continue
+    }
     // 比「我这条消息」还晚 → 那是别人后来的消息，不是我在回的那个会话
     if (ts > when + skew) continue
     // 太旧 → 跟这条消息没关系
     if (when - ts > WINDOW_MS) continue
     cand.push({ id, ts, gap: when - ts, name: String(s?.chat_name || ''), raw: String(s?.last_msg_time || '') })
+  }
+  if (takenBy.length) {
+    log('info', `算会话 ID：跳过 ${takenBy.length} 个已经属于别人的会话（${takenBy.join('、')}）—— 一个单聊不能共用。`)
   }
   // 越接近「我这条消息」排越前（gap 越小越靠前）
   cand.sort((a, b) => a.gap - b.gap)
@@ -334,7 +397,8 @@ export async function lookupChatId(plain, { mcpFor, log: logRaw, at } = {}) {
     // 算出来就是它自己，说明这个企业本来就没问题 —— 不值得记，也不值得多说什么
     return real
   }
-  rememberId(key, real)
+  // 记不下（这个会话已经属于别人）就不能用 —— 那说明算串了，硬发就发到别人那儿。
+  if (!rememberId(key, real)) return ''
   return real
 }
 

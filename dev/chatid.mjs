@@ -40,7 +40,7 @@ process.env.DSH_HOME = (await import('node:fs')).mkdtempSync(
   (await import('node:path')).join((await import('node:os')).tmpdir(), 'wecom-chatid-'),
 )
 
-const { isInvalidChatId, lookupChatId, withChatId, resetChatIdCache, noteInbound, inboundAtOf, anchorChatId } = await import('../src/wecom/chatid.js')
+const { isInvalidChatId, lookupChatId, withChatId, resetChatIdCache, noteInbound, inboundAtOf, anchorChatId, hydrateChatIds } = await import('../src/wecom/chatid.js')
 
 const silent = () => {}
 
@@ -592,6 +592,63 @@ const SEC = 1000
   ok(out.tried?.[1] === 'ok2', '表里存着错值时，仍能自己救回来发出去（不是一直错到有人手动改文件）', JSON.stringify(out))
   ok(out.afterHeal === 'right-chat', '坏值已被换成算出来的真值（自愈后写回盘）', JSON.stringify(out))
   rmSync(home, { recursive: true, force: true })
+}
+
+// ────────────────────────────────────────────────────────────
+// 六、一个会话不能属于两个人（2026-12-12 真机：铁子发文件进了祖银的窗口）
+//
+// 现场：chatids.json 里 JiYou 和铁子的 userid 指向同一个 chat_id。
+// 根因是时间锚定把铁子算成了祖银 —— 接口全程成功，没有任何报错，
+// 只有「文件发错人」这一个后果。所以这一节守的是：
+//   1. 已被别人占用的会话，不能再算给第二个人（跳过，找自己的）
+//   2. 找不到自己的，宁可返回空（发不出去），也不发错人
+//   3. 盘上已有的「一对多」脏数据，启动时要自检清掉
+// ────────────────────────────────────────────────────────────
+{
+  const fs = await import('node:fs')
+  const { join } = await import('node:path')
+  const { DATA_DIR } = await import('../src/core/config.js')
+  const MAP_FILE = join(DATA_DIR, 'chatids.json')
+
+  // 先让祖银正常换算一次，把 chat-A 记到他名下
+  resetChatIdCache({ keepDisk: false })
+  noteInbound('JiYou', NOW, true)
+  const c0 = makeMsg({ sessions: [{ id: 'chat-A', name: '阿巴阿巴', at: NOW - 2 * SEC }] })
+  const ji = await lookupChatId('JiYou', { mcpFor: makeMcpFor({ msg: c0.client }), log: silent })
+  ok(ji === 'chat-A', '先让主人在 chat-A 正常换算一次', `实际 ${ji}`)
+
+  // 铁子发消息：他自己的会话更旧（40 秒），祖银那条更新（2 秒）——
+  // 这正是真机现场：只按时间取最近的，就会把他算成祖银。
+  noteInbound('tiezi', NOW, true)
+  const c1 = makeMsg({
+    sessions: [
+      { id: 'chat-A', name: '阿巴阿巴', at: NOW - 2 * SEC },
+      { id: 'chat-B', name: '叽里呱啦', at: NOW - 40 * SEC },
+    ],
+  })
+  const chose = await lookupChatId('tiezi', { mcpFor: makeMcpFor({ msg: c1.client }), log: silent })
+  ok(chose === 'chat-B', '已被别人占用的会话要跳过，改选他自己的', `实际 ${chose}`)
+
+  // 只剩别人的会话：必须算不出来，绝不能发到别人那里
+  resetChatIdCache({ keepDisk: false })
+  noteInbound('JiYou', NOW, true)
+  const c2 = makeMsg({ sessions: [{ id: 'chat-A', name: '阿巴阿巴', at: NOW - 2 * SEC }] })
+  await lookupChatId('JiYou', { mcpFor: makeMcpFor({ msg: c2.client }), log: silent })
+  noteInbound('tiezi', NOW, true)
+  const c3 = makeMsg({ sessions: [{ id: 'chat-A', name: '阿巴阿巴', at: NOW - 2 * SEC }] })
+  const none = await lookupChatId('tiezi', { mcpFor: makeMcpFor({ msg: c3.client }), log: silent })
+  ok(none === '', '只剩别人的会话时，宁可发不出去也不发错人', `实际 ${none}`)
+  const disk = JSON.parse(fs.readFileSync(MAP_FILE, 'utf8')).chats || {}
+  ok(!disk.tiezi, '算不出来时什么都不写盘', JSON.stringify(disk))
+
+  // 盘上已经是一对多的脏数据（真机现状）：启动自检要清掉
+  fs.mkdirSync(DATA_DIR, { recursive: true })
+  fs.writeFileSync(MAP_FILE, JSON.stringify({ chats: { JiYou: 'chat-A', tiezi: 'chat-A' } }), 'utf8')
+  resetChatIdCache({ keepDisk: true })
+  const loaded = hydrateChatIds({ log: silent })
+  ok(loaded === 0, '一对多的记录一条都不载入', `实际 ${loaded}`)
+  const healed = JSON.parse(fs.readFileSync(MAP_FILE, 'utf8')).chats || {}
+  ok(Object.keys(healed).length === 0, '并且从盘上清掉，等各自重新算', JSON.stringify(healed))
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败`)

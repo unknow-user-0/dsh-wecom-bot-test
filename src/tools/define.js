@@ -5,7 +5,35 @@
 // object(properties, additionalProperties) / json / oneOf。**minimum / maximum / pattern /
 // maxItems / minLength / format 一律不被支持**，写了也不会生效，不要依赖它们做校验。
 //
-// render 可选：默认只回一行文字；工具要把图片之类的内容块放进结果时自己传。
+// render 可选：工具要把图片之类的内容块放进结果时自己传。
+// 不传就走下面的默认 render —— 注意它不再是「只回一个 ✓」了：
+// 那样会把返回体里的 title / text / controls 全丢掉，模型看到 ✓ 以为读到了、
+// 实际一个字节都没拿到（browser_* 三件套在 2026-12 就是这么坏的）。
+
+// 默认 render 不往文本里塞的大字段：dataUrl 是整张图的 base64，塞进去就是几 MB。
+const RENDER_SKIP = new Set(['ok', 'message', 'dataUrl'])
+const RENDER_MAX = 4000
+
+function summarized(value) {
+  const out = {}
+  for (const [k, v] of Object.entries(value || {})) {
+    if (RENDER_SKIP.has(k) || v === undefined || v === null) continue
+    if (typeof v === 'string') {
+      const s = v.trim()
+      if (!s) continue
+      out[k] = s.length > RENDER_MAX ? `${s.slice(0, RENDER_MAX)}…（共 ${s.length} 字，已截断）` : s
+    } else {
+      out[k] = v
+    }
+  }
+  if (!Object.keys(out).length) return ''
+  try {
+    const s = JSON.stringify(out, null, 1)
+    return s.length > RENDER_MAX * 2 ? `${s.slice(0, RENDER_MAX * 2)}\n…（更多内容已截断）` : s
+  } catch {
+    return ''
+  }
+}
 
 export function defineTool({ name, description, properties = {}, required = [], execute, render, slow, adminOnly }) {
   const parameters = { type: 'object', properties, required, additionalProperties: false }
@@ -21,9 +49,12 @@ export function defineTool({ name, description, properties = {}, required = [], 
     parameters,
     output: {
       schema: { type: 'object', additionalProperties: true, properties: {} },
-      render: render || ((_args, value) => [
-        { type: 'text', text: value && value.ok === false ? '✗ ' + (value.message || '没成功') : (value && value.message) || '✓' },
-      ]),
+      render: render || ((_args, value) => {
+        if (value && value.ok === false) return [{ type: 'text', text: '✗ ' + (value.message || '没成功') }]
+        if (value && value.message) return [{ type: 'text', text: String(value.message) }]
+        const s = summarized(value)
+        return [{ type: 'text', text: s || '✓' }]
+      }),
     },
     async execute(args, exec) {
       try {

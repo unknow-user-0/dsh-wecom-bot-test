@@ -1104,9 +1104,14 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
             ? h('div', { className: 'wb-list' }, users.map((u) => h('div', { key: u.userId, className: 'wb-item' },
               h('div', { className: 'main' },
                 h('div', { className: 't wb-mono' }, u.userId),
-                u.name ? h('div', { className: 'wb-dim wb-small' }, u.name) : null),
+                u.name ? h('div', { className: 'wb-dim wb-small' }, u.name) : null,
+                u.fromAdmin ? h('div', { className: 'wb-dim wb-small' }, '管理员，自动在这里') : null),
               h(Btn, {
                 sm: true, kind: 'ghost',
+                // 管理员自动补进来的条目不给删：删了下次读配置又会被补回来，
+                // 「删了又回来」最容易让人以为名单坏了。要移除就去上面的管理员列表里删。
+                disabled: u.fromAdmin === true,
+                title: u.fromAdmin === true ? '管理员自动在此名单里，请到「管理员」里移除' : '',
                 // 按 userId 过滤，别按对象引用 —— 数组是每次渲染重建的，
                 // 按引用比对从来没命中过，点了没反应。
                 onClick: () => setD('allow.users', users.filter((x) => x.userId !== u.userId)),
@@ -1477,15 +1482,14 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
               '收文件是另一回事：私聊发来的都收，群里发的不收（这条不设开关）。'),
 
             // 上限写在界面上，别只写在报错里：用户往往是「点了发、等到失败」才知道有这回事。
-            // 768 KB 不是我们随便挑的：MCP 一次 tools/call 的 arguments 总长上限 1048576 字节，
-            // base64 又把文件放大三分之一，所以原文件实际只能到 768 KB 左右。
-            // 以前这里写「20 MB（企微硬上限）」是旧通道的数字，在现在这条路上是错的。
+            // 用户不需要知道内部走了哪条通道，只需要知道「多大能发」。真正的两条通道
+            // （长连接分片 / MCP 内联回退）在出错了才由报错说清。
             h('div', { className: 'wb-dim wb-small', style: { marginTop: 4 } },
-              '发出去的文件单个最多 768 KB（走 MCP 上传，编码后上限 1 MB）。更大的先传到微盘，再把链接发过去。'),
+              '发出去的文件：单个最多 20 MB（视频 10 MB、图片 2 MB）。再大就发不出去了，微盘也绕不过去。'),
 
             // 排查入口就放在管这件事的卡片里：用户遇到「发不出去」，
             // 来的是这一页；以前藏在日志页，等于让他先翻日志才找得到。
-            h(Diagnose, { toast, bare: true })),
+            h(Diagnose, { toast, st, bare: true })),
 
         h(Card, {
           title: '上下文补齐',
@@ -2743,9 +2747,23 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
     // 和那张卡管的是同一件事。放日志页等于让人先翻日志才找得到排查入口 ——
     // 用户遇到「发不出去」，第一反应是去功能页看设置，不是去看日志。
     // 结果里所有 ID 都是脱敏的 —— 这份东西是要发给人看的，不是给自己看的。
-    function Diagnose({ toast, bare }) {
+    function Diagnose({ toast, bare, st }) {
       const [r, setR] = useState(null)
       const [busy, setBusy] = useState(false)
+      // 发个文件试试：真发一条消息到主人私聊。
+      // 为什么值得单独开一个：文件发不出去时，靠让机器人在群里试错，一轮一轮都是黑盒；
+      // 这里走的是工具用的同一条路（sendLocalFile），成功/失败一眼能看见。
+      const [testPath, setTestPath] = useState('')
+      const [testBusy, setTestBusy] = useState(false)
+      const testSend = async () => {
+        const p = testPath.trim()
+        if (!p) return
+        setTestBusy(true)
+        const out = await post('/test-send-file', { path: p, chatId: st?.ownerId || '', kind: 'dm' })
+        setTestBusy(false)
+        if (!out || out.ok === false) { toast(out?.message || '没发出去', 'err'); return }
+        toast(`发出去了：${out.fileName}（${Math.round((out.bytes || 0) / 1024)} KB，走${out.via === 'ws' ? '长连接' : ' MCP'}）`, 'ok')
+      }
       const run = async () => {
         setBusy(true)
         const out = await get('/diagnose/chatid')
@@ -2784,9 +2802,20 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
           h('div', { className: 'wb-row', style: { justifyContent: 'space-between', alignItems: 'center' } },
             h('div', null,
               h('div', { style: { fontWeight: 600 } }, '排查：图片和文件发得出去吗'),
-              h('div', { className: 'wb-hint', style: { marginTop: 2 } }, '只读：只列会话、只查通讯录，不发送任何消息。')),
+              h('div', { className: 'wb-hint', style: { marginTop: 2 } }, '检查本身是只读的：只列会话、只查通讯录，不发送任何消息。下面「发试试」才会真的发一条。')),
             actions),
-          h('div', { style: { marginTop: 10 } }, body))
+          h('div', { style: { marginTop: 10 } }, body),
+          h('div', { style: { marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--wb-line, #eee)' } },
+            h('div', { className: 'wb-hint' }, '发个文件试试：走和工具同一条路，真发一条到你自己的私聊。成功会告诉你是哪条通道，失败会直接说为什么。'),
+            h('div', { className: 'wb-row', style: { marginTop: 6 } },
+              h('input', {
+                className: 'wb-input wb-mono',
+                value: testPath,
+                placeholder: 'C:\\Users\\你\\Desktop\\周报.pdf',
+                onChange: (e) => setTestPath(e.target.value),
+              }),
+              h(Btn, { sm: true, kind: 'primary', disabled: testBusy || !testPath.trim(), onClick: () => void testSend() },
+                testBusy ? '发着…' : '发试试'))))
       }
 
       return h(Card, {

@@ -14,7 +14,7 @@
 //    im-union lib/channels/wecom.js:3 原话「Node 全局 WebSocket(undici) 与本服务端
 //    升级握手不兼容，实测订阅必失败」。真机复现是 error 事件 + close 1006。
 
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { tryRequire } from '../core/deps.js'
 
 let WsLib
@@ -433,6 +433,76 @@ export function createWecomClient(options) {
     return send(chatId, chatType, { msgtype: 'markdown', markdown: { content: text } })
   }
 
+  /**
+   * 长连接分片上传临时素材：init → chunk × N → finish，返回 { type, media_id, created_at }。
+   *
+   * 与 MCP 的 media_upload 是两条通道：MCP 一次 tools/call 的参数上限 1 MiB（40058），
+   * 这里每片 512 KB（base64 前），不受那个限制。
+   * 帧格式照企微官方 @wecom/aibot-node-sdk 的 uploadMedia，2026-12-07 真机验证 19 MB 文件可过。
+   *
+   * ⚠ 传得动不等于收得下：企微**文件素材**的硬上限是 20 MB（20 MB(20971520) 通过、
+   * 20.5 MB 报 40006 invalid file size，真机二分）。SDK 那句「100 片 ≈ 50 MB」
+   * 在本场景不成立——所以这里先拦 20 MB，别白传几十片再被服务端打回来。
+   */
+  async function uploadMedia(buffer, { type = 'file', filename = 'file' } = {}) {
+    const CHUNK_SIZE = 512 * 1024
+    const MAX_BYTES = 20 * 1024 * 1024
+    const UPLOAD_TIMEOUT_MS = 30_000
+    const totalSize = buffer.length
+    if (totalSize > MAX_BYTES) {
+      throw new WecomApiError(`文件 ${(totalSize / 1048576).toFixed(1)} MB，超过企微文件素材上限 20 MB`, -1)
+    }
+    const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE))
+    const md5 = createHash('md5').update(buffer).digest('hex')
+    const init = await request({
+      cmd: 'aibot_upload_media_init',
+      headers: { req_id: newReqId('upinit') },
+      body: { type, filename, total_size: totalSize, total_chunks: totalChunks, md5 },
+    }, 'upinit', UPLOAD_TIMEOUT_MS)
+    const uploadId = init?.body?.upload_id
+    if (!uploadId) throw new WecomApiError(`上传初始化没返回 upload_id：${JSON.stringify(init?.body ?? {}).slice(0, 200)}`, -1)
+
+    // 并发照官方 SDK：片数多了并发要降，否则企微后端会回 system error
+    const concurrency = totalChunks <= 4 ? totalChunks : totalChunks <= 10 ? 3 : 2
+    let nextIndex = 0
+    const errors = []
+    const worker = async () => {
+      while (nextIndex < totalChunks) {
+        const index = nextIndex++
+        const start = index * CHUNK_SIZE
+        const chunk = buffer.subarray(start, Math.min(start + CHUNK_SIZE, totalSize))
+        let lastError = null
+        for (let attempt = 0; attempt <= 2; attempt += 1) {
+          try {
+            await request({
+              cmd: 'aibot_upload_media_chunk',
+              headers: { req_id: newReqId('upchunk') },
+              body: { upload_id: uploadId, chunk_index: index, base64_data: chunk.toString('base64') },
+            }, 'upchunk', UPLOAD_TIMEOUT_MS)
+            lastError = null
+            break
+          } catch (error) {
+            lastError = error
+            if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)))
+          }
+        }
+        if (lastError) { errors.push(lastError); return }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(concurrency, totalChunks) }, () => worker()))
+    if (errors.length) throw errors[0]
+
+    const finish = await request({
+      cmd: 'aibot_upload_media_finish',
+      headers: { req_id: newReqId('upfin') },
+      body: { upload_id: uploadId },
+    }, 'upfin', UPLOAD_TIMEOUT_MS)
+    const mediaId = finish?.body?.media_id
+    if (!mediaId) throw new WecomApiError(`上传完成没返回 media_id：${JSON.stringify(finish?.body ?? {}).slice(0, 200)}`, -1)
+    log('info', `分片上传完成：${filename}（${totalSize} 字节，${totalChunks} 片）`)
+    return { type: finish?.body?.type ?? type, media_id: mediaId, created_at: finish?.body?.created_at }
+  }
+
   return {
     connect,
     disconnect,
@@ -441,6 +511,7 @@ export function createWecomClient(options) {
     createStream,
     send,
     sendText,
+    uploadMedia,
     onMessage(fn) { msgListeners.push(fn); return () => { const i = msgListeners.indexOf(fn); if (i >= 0) msgListeners.splice(i, 1) } },
     onEvent(fn) { eventListeners.push(fn); return () => { const i = eventListeners.indexOf(fn); if (i >= 0) eventListeners.splice(i, 1) } },
     onState(fn) { stateListeners.push(fn); return () => { const i = stateListeners.indexOf(fn); if (i >= 0) stateListeners.splice(i, 1) } },

@@ -284,7 +284,7 @@ export function normalizeRoots(list) {
   return out
 }
 
-function normalize(c) {
+export function normalize(c) {
   if (!ACCESS_MODES.includes(c.accessMode)) c.accessMode = 'whitelist'
   if (!['million', 'tenMillion', 'hundredMillion'].includes(c.quota.unit)) c.quota.unit = 'million'
   if (!['owner', 'ownerAdmin', 'all'].includes(c.features.localFileAccess)) c.features.localFileAccess = 'ownerAdmin'
@@ -381,9 +381,15 @@ function normalize(c) {
   const asUser = (v) => {
     if (v && typeof v === 'object') {
       const userId = String(v.userId ?? v.userid ?? v.id ?? v.value ?? '').trim()
-      return { userId, chatId: String(v.chatId ?? v.chatid ?? '').trim(), name: String(v.name ?? '').trim() }
+      return {
+        userId,
+        chatId: String(v.chatId ?? v.chatid ?? '').trim(),
+        name: String(v.name ?? '').trim(),
+        // 「因为管理员身份才在这里」的标记，见下面的单向同步
+        fromAdmin: v.fromAdmin === true,
+      }
     }
-    return { userId: String(v ?? '').trim(), chatId: '', name: '' }
+    return { userId: String(v ?? '').trim(), chatId: '', name: '', fromAdmin: false }
   }
   const asGroup = (v) => {
     if (v && typeof v === 'object') {
@@ -405,6 +411,25 @@ function normalize(c) {
   }
   c.allow.users = dedupe(c.allow.users.map(asUser).filter((u) => u.userId), (u) => u.userId)
   c.allow.groups = dedupe(c.allow.groups.map(asGroup).filter((g) => g.chatId), (g) => g.chatId)
+
+  // 管理员 / 主人天然是「可聊天的人」：单向补进私聊白名单（admins ⊆ allow.users）。
+  // 反向不同步 —— 白名单里的人不会因此变成管理员。
+  //
+  // fromAdmin 标出「因为管理员身份才在这里」的条目：
+  //   · 删管理员时只清这些，用户自己手动加的白名单一条不动；
+  //   · 用户先手动加、后升管理员的，条目已存在就保留原样（不标 fromAdmin），
+  //     将来降级 / 删除管理员，他仍然留在白名单里 —— 那本来就是用户的意愿。
+  //
+  // 放在 normalize 里而不是 addAdmin / removeAdmin 里，是因为读写配置都会跑它：
+  // 面板操作、手改 config.json、老配置升级，三种路径都能自愈，不会漏。
+  const adminIds = new Set(admins.map((a) => a.userid))
+  c.allow.users = c.allow.users.filter((u) => !(u.fromAdmin && !adminIds.has(u.userId)))
+  const allowIds = new Set(c.allow.users.map((u) => u.userId))
+  for (const a of admins) {
+    if (allowIds.has(a.userid)) continue
+    c.allow.users.push({ userId: a.userid, chatId: '', name: a.name || '', fromAdmin: true })
+    allowIds.add(a.userid)
+  }
   c.accessMode = ACCESS_MODES.includes(c.accessMode) ? c.accessMode : 'whitelist'
 
   // 依赖：只保留给得成样的东西。源表里一条源至少得有个 https 地址，
@@ -449,8 +474,8 @@ export function publicConfig(c) {
   out.allow = {
     users: (Array.isArray(c.allow?.users) ? c.allow.users : []).map((u) =>
       (typeof u === 'object'
-        ? { userId: u.userId, chatId: u.chatId || '', name: u.name || '' }
-        : { userId: String(u), chatId: '', name: '' })),
+        ? { userId: u.userId, chatId: u.chatId || '', name: u.name || '', fromAdmin: u.fromAdmin === true }
+        : { userId: String(u), chatId: '', name: '', fromAdmin: false })),
     groups: (Array.isArray(c.allow?.groups) ? c.allow.groups : []).map((g) =>
       (typeof g === 'object'
         ? { chatId: g.chatId, name: g.name || '' }

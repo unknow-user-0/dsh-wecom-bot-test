@@ -19,6 +19,7 @@
 
 import { createServer } from 'node:http'
 import { pathToFileURL } from 'node:url'
+import { createHash } from 'node:crypto'
 import { tryRequire } from '../src/core/deps.js'
 
 const wsLib = tryRequire('ws')
@@ -33,8 +34,11 @@ const portArg = args.indexOf('--port')
 const PORT = portArg >= 0 ? Number(args[portArg + 1]) : 18080
 
 /** 这个会话收到的所有东西（给 e2e 断言用） */
-const log = { sent: [], responded: [], failed: [] }
+const log = { sent: [], responded: [], failed: [], uploadChunks: [], uploaded: [] }
 let socket = null
+/** 分片上传的暂存区：upload_id → { total_size, total_chunks, md5, chunks: Map } */
+const uploads = new Map()
+let upSeq = 0
 let subscribed = null
 
 export function startFakeWecom({ port = PORT } = {}) {
@@ -120,6 +124,36 @@ export function startFakeWecom({ port = PORT } = {}) {
       if (frame.cmd === 'aibot_respond_msg') {
         log.responded.push({ reqId, body: frame.body })
         return reply({ errcode: 0, errmsg: 'ok' })
+      }
+      if (frame.cmd === 'aibot_upload_media_init') {
+        const b = frame.body || {}
+        const id = 'up-' + (++upSeq)
+        uploads.set(id, { ...b, chunks: new Map() })
+        return reply({ errcode: 0, errmsg: 'ok', body: { upload_id: id } })
+      }
+      if (frame.cmd === 'aibot_upload_media_chunk') {
+        const b = frame.body || {}
+        const u = uploads.get(b.upload_id)
+        if (!u) return reply({ errcode: 40010, errmsg: 'upload_id 不存在' })
+        const data = Buffer.from(String(b.base64_data || ''), 'base64')
+        u.chunks.set(Number(b.chunk_index), data)
+        log.uploadChunks.push({ uploadId: b.upload_id, index: Number(b.chunk_index), bytes: data.length })
+        return reply({ errcode: 0, errmsg: 'ok' })
+      }
+      if (frame.cmd === 'aibot_upload_media_finish') {
+        const b = frame.body || {}
+        const u = uploads.get(b.upload_id)
+        if (!u) return reply({ errcode: 40010, errmsg: 'upload_id 不存在' })
+        const order = [...u.chunks.keys()].sort((a, b2) => a - b2)
+        const buf = Buffer.concat(order.map((k) => u.chunks.get(k)))
+        u.received = buf
+        log.uploaded.push({
+          id: b.upload_id, type: u.type, filename: u.filename,
+          totalSize: u.total_size, totalChunks: u.total_chunks,
+          gotSize: buf.length, chunkCount: u.chunks.size,
+          md5Ok: createHash('md5').update(buf).digest('hex') === u.md5,
+        })
+        return reply({ errcode: 0, errmsg: 'ok', body: { type: u.type, media_id: 'MEDIA-' + b.upload_id, created_at: Date.now() } })
       }
       if (frame.cmd === 'aibot_send_msg') {
         log.sent.push({ reqId, body: frame.body })

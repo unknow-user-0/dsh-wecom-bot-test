@@ -400,9 +400,11 @@ export function buildTools(d) {
   tools.push(defineTool({
     name: 'wecom_disk',
     description: [
-      '操作企微微盘（上传大文件、搜文件）。走 MCP 的 disk 服务。',
+      '操作企微微盘（传文件进微盘、搜文件）。走 MCP 的 disk 服务。',
       '注意：微盘**没有删除**接口，也没有「列出全部」，只能按关键词搜。',
       '上传后落在「共享空间」里，用 disk_files_search 才搜得到。',
+      '⚠ 微盘上传不是「大文件出路」：它要先把文件换成 media_id，那一步塞在 MCP 参数里，同样卡在 768 KB。',
+      '   几百 KB 以上的文件想发给某个人，用 wecom_send_local（长连接分片上传，能到 20 MB）。',
       '上传也是发文件，所以同样受「本机文件」的范围限制：只能传允许目录里的文件。',
     ].join('\n'),
     properties: {

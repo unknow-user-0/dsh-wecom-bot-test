@@ -92,17 +92,24 @@ if (send2) {
 }
 
 // ---------- ③ disk_files_upload 用 content_path ----------
-console.log('\n【3】微盘上传：字段名是 content_path，不是 file_path')
+console.log('\n【3】微盘上传：先换 media_id，再传 file_content_media')
 const tmpFile = join(process.env.DSH_HOME, 'tiny.txt')
 writeFileSync(tmpFile, 'hello')
 calls.length = 0
 await outbound.uploadToDisk({ path: tmpFile }, { mcpFor: fakeMcpFor }).catch((e) => {
   console.log('    uploadToDisk 抛错（真实服务要授权，这里只看字段名）:', e.message.slice(0, 80))
 })
+const mu = calls.filter((c) => c.name === 'media_upload').at(-1)
+ok(Boolean(mu), '先调了 media_upload 换 media_id', calls.map((c) => c.name).join(','))
+if (mu) {
+  ok(typeof mu.args.base64_content === 'string' && mu.args.base64_content.length > 0, 'media_upload 带 base64_content')
+  ok(mu.args.file_name === 'tiny.txt', 'media_upload 带了 file_name')
+}
 const up = calls.filter((c) => c.name === 'disk_files_upload').at(-1)
 ok(Boolean(up), '真打到了 disk_files_upload', calls.map((c) => c.name).join(','))
 if (up) {
-  ok('content_path' in up.args, '用了 content_path', JSON.stringify(up.args))
+  ok(Boolean(up.args.file_content_media), '用的是 file_content_media（必填的 media_id）', JSON.stringify(up.args))
+  ok(!('content_path' in up.args), '没再用 content_path（那是微盘里的路径，不是本机路径）', JSON.stringify(up.args))
   ok(!('file_path' in up.args), '没有用不存在的 file_path', JSON.stringify(up.args))
   ok(up.args.file_name === 'tiny.txt', 'file_name 还在')
 }
@@ -116,19 +123,31 @@ ok(worstB64 + 1024 < 1_048_576, 'base64 之后仍在上限内（留 1 KB 外壳�
   `b64=${worstB64} 上限=1048576`)
 
 // ---------- ⑤ 超限时本地先拦，别让服务端报 40058 ----------
-console.log('\n【5】超过上限：本地就说清楚，不去撞 40058')
+console.log('\n【5】超过 MCP 上限：不硬发，说清「只能走长连接」')
 calls.length = 0
 const bigPath = join(process.env.DSH_HOME, 'big.bin')
 writeFileSync(bigPath, Buffer.alloc(MAX + 1024, 0x41))
 let threw = null
 try {
+  // 不传 wecom：等同于长连接没连上（那个场景在 dev/upload-ws.mjs 里覆盖）
   await outbound.sendLocalFile({ path: bigPath, chatId: 'u1', chatType: 1 }, { mcpFor: fakeMcpFor })
 } catch (e) { threw = e }
 ok(Boolean(threw), '超限时抛错，不是硬发')
-ok(threw?.code === 'too_large', '错误码是 too_large', threw?.code)
-ok(/KB|MB/.test(threw?.message || ''), '报错里有人能看懂的大小', threw?.message)
+ok(threw?.code === 'no_ws', '768 KB 以上现在归长连接，没连上就是 no_ws', threw?.code)
+ok(/长连接/.test(threw?.message || ''), '报错里说清是长连接的事', threw?.message)
 ok(calls.filter((c) => c.name === 'media_upload').length === 0,
   '没有真的去上传（省一次必然失败的请求）')
+
+// 超过长连接那一档的类型上限：必须明说发不出去，不能闷着
+const hugePath = join(process.env.DSH_HOME, 'huge.bin')
+writeFileSync(hugePath, Buffer.alloc(outbound.MAX_WS_FILE_BYTES.file + 1024, 0x41))
+let hugeThrew = null
+try {
+  await outbound.sendLocalFile({ path: hugePath, chatId: 'u1', chatType: 1 }, { mcpFor: fakeMcpFor, wecom: { connected: true, uploadMedia: async () => ({ media_id: 'x' }) } })
+} catch (e) { hugeThrew = e }
+ok(hugeThrew?.code === 'too_large', '超过类型上限仍是 too_large', hugeThrew?.code)
+ok(/20\.0? *MB|20MB/.test(hugeThrew?.message || '') || /20971/.test(hugeThrew?.message || '') || /20[0-9]+ *KB/.test(hugeThrew?.message || ''),
+  '报错里写了类型上限', hugeThrew?.message)
 
 // ---------- ⑥ 图片压缩预算必须等于上传上限 ----------
 console.log('\n【6】图片压缩预算 = 上传上限（不然压完还是发不出去）')

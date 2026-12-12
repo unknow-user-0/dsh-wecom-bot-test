@@ -118,5 +118,47 @@ ok('群也存成对象', autoCfg.allow.groups[0]?.chatId === 'grp_new' && autoCf
 ok('登记完立刻就能聊', checkAccess(autoCfg, dm('u_new')).allowed)
 ok('登记完的群立刻能聊', checkAccess(autoCfg, grp('grp_new')).allowed)
 
+console.log('\n⑧ 管理员自动进白名单，删管理员只清自动补的那条')
+const { normalize, merge, DEFAULTS } = await import('../src/core/config.js')
+// normalize 同时被 loadConfig / saveConfig 调用：测它就等于测「读写都会自愈」。
+// 它吃的是「已经并过默认值」的整份配置（缺 quota 会直接抛），所以先 merge。
+const cfgOf = (patch) => normalize(merge(DEFAULTS, patch))
+const syncCfg = cfgOf({
+  accessMode: 'whitelist',
+  admins: [{ userid: 'u_boss', role: 'owner', name: '老板' }, { userid: 'u_help', role: 'admin', name: '助理' }],
+  allow: { users: [{ userId: 'u_manual', name: '手动加的' }], groups: [] },
+})
+const inAllow = (id) => syncCfg.allow.users.some((u) => u.userId === id)
+ok('主人自动进白名单', inAllow('u_boss'))
+ok('普通管理员也自动进白名单', inAllow('u_help'))
+ok('自动补的标了 fromAdmin', syncCfg.allow.users.find((u) => u.userId === 'u_help')?.fromAdmin === true)
+ok('手动加的不标 fromAdmin', syncCfg.allow.users.find((u) => u.userId === 'u_manual')?.fromAdmin !== true)
+ok('自动补的带了名字', syncCfg.allow.users.find((u) => u.userId === 'u_boss')?.name === '老板')
+
+// 删掉普通管理员：自动补的那条要消失，手动加的不许动
+const afterRemove = cfgOf({ ...syncCfg, admins: [{ userid: 'u_boss', role: 'owner', name: '老板' }] })
+ok('删管理员后自动条目消失', !afterRemove.allow.users.some((u) => u.userId === 'u_help'))
+ok('删管理员不影响手动条目', afterRemove.allow.users.some((u) => u.userId === 'u_manual'))
+ok('主人那条还在', afterRemove.allow.users.some((u) => u.userId === 'u_boss' && u.fromAdmin === true))
+
+// 手动加过、后来升管理员：条目保留但不标 fromAdmin，将来降级仍在名单里
+const manualThenAdmin = cfgOf({
+  accessMode: 'whitelist',
+  admins: [{ userid: 'u_manual', role: 'admin', name: '手动加的' }],
+  allow: { users: [{ userId: 'u_manual', name: '手动加的' }], groups: [] },
+})
+ok('已存在的条目不被标成 fromAdmin', manualThenAdmin.allow.users.find((u) => u.userId === 'u_manual')?.fromAdmin !== true)
+const afterDemote = cfgOf({ ...manualThenAdmin, admins: [] })
+ok('降级后仍留在白名单（那是用户自己加的）', afterDemote.allow.users.some((u) => u.userId === 'u_manual'))
+
+// 群里的管理员：能聊，但档位必须是 social（群里有别人看着，不能给主人档能力）
+const groupAdmin = checkAccess(
+  { accessMode: 'whitelist', admins: [{ userid: 'u_help', role: 'admin', name: '助理' }], allow: { users: [], groups: [] } },
+  { kind: 'group', chatId: 'grp_any', groupName: '随便一个群', userId: 'u_help', displayName: '助理' },
+)
+ok('管理员在未加白名单的群里也能聊', groupAdmin.allowed)
+ok('群里的管理员档位是 social', groupAdmin.level === 'social', groupAdmin.level)
+ok('群里的普通成员仍然进不来', checkAccess({ accessMode: 'whitelist', admins: [], allow: { users: [], groups: [] } }, { kind: 'group', chatId: 'grp_any', userId: 'u_nobody', displayName: '路人' }).allowed === false)
+
 console.log(`\n${fail ? '❌' : '✅'} ${pass} 项通过${fail ? `，${fail} 项失败` : ''}\n`)
 process.exit(fail ? 1 : 0)

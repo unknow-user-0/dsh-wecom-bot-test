@@ -54,6 +54,11 @@ export function checkAccess(cfg, chat) {
   // 普通管理员：能聊，档位是 admin（本机文件只在主人允许的目录里）
   if (chat.kind === 'dm' && admin) return { allowed: true, reason: '管理员', level: 'admin', admin }
 
+  // 管理员在群里也一样能聊 —— 管理员身份在任何会话都认，不要求额外加群白名单。
+  // 档位仍给 social：群里有别人看着，不给本机文件 / 浏览器这类主人档能力。
+  // 与 hub.js 的 levelFor 口径一致（那边非单聊恒 social），两处必须先看对方再改。
+  if (chat.kind === 'group' && admin) return { allowed: true, reason: '管理员在群里', level: 'social', admin }
+
   if (cfg.accessMode === 'open') {
     return { allowed: true, reason: '开放模式', level: 'social', admin }
   }

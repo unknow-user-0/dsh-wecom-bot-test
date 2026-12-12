@@ -16,7 +16,7 @@ import {
   isImagePath, sniffImageMime, KERNEL_IMAGE_MIMES,
   localBlockedMessage, levelOf, cfgForLocalLevel,
 } from '../fs/local.js'
-import { sendLocalFile, MAX_FILE_BYTES } from '../wecom/outbound.js'
+import { sendLocalFile, MAX_SEND_FILE_BYTES } from '../wecom/outbound.js'
 import { toKernelImage } from '../wecom/media.js'
 
 const MB = 1048576
@@ -72,7 +72,7 @@ function isConfirmWord(said) {
 }
 
 export function buildLocalTools(d) {
-  const { getConfig, mcpFor, chatOfSession, log, lastText, people } = d
+  const { getConfig, mcpFor, chatOfSession, log, lastText, people, getWecom } = d
   const tools = []
 
   // ── 读本机文件（文本 / 图） ─────────────────────────────
@@ -228,7 +228,7 @@ export function buildLocalTools(d) {
       '不填 to 就发到当前会话；填 to 可以发给别人（对方 userid，或群 chatid）。',
       '⚠ 发给别人的时候：第一次调用会被拦下来，让你先跟管理员确认。',
       '   先把「要发给谁、发的是哪个文件」说清楚，等他点头，再带 confirm=true 调第二次。别自己替他决定。',
-      `单文件上限 ${fmtSize(MAX_FILE_BYTES)}（base64 编码会把体积放大三分之一，MCP 一次最多带 1 MiB）。更大的先传微盘再发链接。`,
+      `单文件上限 ${fmtSize(MAX_SEND_FILE_BYTES)}（图片 2 MB、视频 10 MB）。超过上限的发不出去，会明说。`,
       '只能在主人允许的目录里取文件。',
       '发失败会明说原因（不在允许目录 / 文件太大 / 没配 MCP），失败就如实说失败。',
     ].join('\n'),
@@ -254,8 +254,8 @@ export function buildLocalTools(d) {
       const s = statLocal(gcfg, path)
       if (!s.ok) return s
       if (s.isDir) return { ok: false, message: `这是个目录，发不了。要发里面的某个文件：${s.path}` }
-      if (s.size > MAX_FILE_BYTES) {
-        return { ok: false, message: `这个文件有点大（${fmtSize(s.size)}），企微上限 ${fmtSize(MAX_FILE_BYTES)}，发不出去。` }
+      if (s.size > MAX_SEND_FILE_BYTES) {
+        return { ok: false, message: `这个文件有点大（${fmtSize(s.size)}），企微上限 ${fmtSize(MAX_SEND_FILE_BYTES)}，发不出去。` }
       }
 
       // 「能不能发」这一层已经由 features.localFileAccess 决定了（blockedMessage 里判的），
@@ -301,9 +301,11 @@ export function buildLocalTools(d) {
       // 真正的发送：两条路都收口到这里，别写两遍。
       async function deliver({ path: p, chatId, chatType, fileName: name }) {
         try {
-          const r = await sendLocalFile({ path: p, chatId, chatType }, { mcpFor, log })
+          const r = await sendLocalFile({ path: p, chatId, chatType }, { mcpFor, log, wecom: getWecom?.() })
           const where = chatId === chat.chatId ? '当前会话' : (chatType === 2 ? `群 ${chatId}` : `会话 ${chatId}`)
-          return { ok: true, message: `已发出 ${r.fileName}（${fmtSize(r.bytes)}）→ ${where}。`, bytes: r.bytes, fileName: name }
+          // 压缩过要说出来：对面收到的是一张被缩小过的图，用户有权知道
+          const note = r.compressed ? '（图太大，已压缩后发出）' : ''
+          return { ok: true, message: `已发出 ${r.fileName}（${fmtSize(r.bytes)}）${note} → ${where}。`, bytes: r.bytes, fileName: r.fileName, compressed: Boolean(r.compressed) }
         } catch (error) {
           return { ok: false, message: error.message }
         }
