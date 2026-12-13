@@ -16,6 +16,8 @@ export function createFakeHost(opts = {}) {
   const tools = new Map()
   const restricts = []
   const createCalls = []
+  // 全局轮次序号：turnPlan 按它取结果（跨会话连续编号，见 followup 里的说明）
+  let turnSeq = 0
 
   const ctx = {
     effect(fn, label) {
@@ -134,13 +136,21 @@ export function createFakeHost(opts = {}) {
             rec.prompts.push(message)
             // 模拟模型跑一轮：先回 assistant/message，再 turn/end
             const turn = rec.prompts.length
+            // turnPlan 按「全局第几轮」给结果（不是每个会话各算各的）——
+            // 要测「第一轮失败 → 换会话 → 重放那一轮成功」，第二轮的序号必须接着算，
+            // 否则新会话又从第 1 轮开始，会一直拿到失败配置、无限重开。
+            turnSeq += 1
+            const planned = Array.isArray(opts.turnPlan)
+              ? (opts.turnPlan[turnSeq - 1] || opts.turnPlan[opts.turnPlan.length - 1])
+              : null
+            const reason = planned || { kind: opts.turnEnd ?? 'completed' }
             emit('session/event', rec.agent.session, {
               type: 'assistant/message',
               data: { turn, message: { content: [{ type: 'text', text: opts.replyText ?? '好的' }] } },
             })
             emit('session/event', rec.agent.session, {
               type: 'turn/end',
-              data: { turn, reason: { kind: opts.turnEnd ?? 'completed' } },
+              data: { turn, reason },
             })
           },
           async steer(message) { rec.steers.push(message) },

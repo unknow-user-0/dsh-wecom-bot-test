@@ -322,6 +322,39 @@ export function createHub({ ctx, log, getConfig, onRetire }) {
     return true
   }
 
+  /**
+   * 给这个企微会话换一个新 DSH 会话（旧的退役）。
+   *
+   * 用途只有三种：上下文超限、会话文件坏了、用户手动说「重开会话」。
+   * 人格和长期记忆在插件侧（persona/ memory/），不在会话里 ——
+   * 所以换会话丢的只是这一轮的对话历史，人设和记过的事都还在。
+   *
+   * 旧会话必须一起退役（摘工具 + 归档），否则侧栏里会留着一个还挂着
+   * 上一档工具的孤儿会话，那个洞比「上下文丢了」严重得多。
+   */
+  async function renewSession(chat) {
+    const cfg = getConfig()
+    const key = sessionKeyOf('wecom', chat.kind, chat.chatId)
+    const old = loadMap().chats[key]?.sessionId || ''
+    const level = levelFor(cfg, chat)
+    const sid = await createSession(chat, level, cfg)
+    const agent = await resolveAgent(sid)
+    if (old) {
+      try { onRetire?.(old) } catch (error) { log.debug(`退役旧会话时出错：${error.message}`) }
+      const reg = dsh.workspaceRegistry || dsh.get?.('workspaceRegistry')
+      try {
+        if (reg && typeof reg.archiveSession === 'function') {
+          // stopActivity：旧会话可能正跑着一轮，直接归档会因「会话活跃」被拒
+          await reg.archiveSession(old, { stopActivity: true })
+        }
+      } catch (error) {
+        log.warn(`换会话时旧会话 ${old.slice(-8)} 归档失败（${error.message}），它的工具已摘`)
+      }
+      log.info(`${key} 换了新会话：${old.slice(-8)} → ${sid.slice(-8)}`)
+    }
+    return { agent, sessionId: sid, level, oldSessionId: old }
+  }
+
   return {
     agentFor,
     prompt,
@@ -331,6 +364,7 @@ export function createHub({ ctx, log, getConfig, onRetire }) {
     presetFor,
     ensureWorkspace,
     forgetSessions,
+    renewSession,
     resolveAgent,
     workspaceDir: () => workspaceDirOf(getConfig()),
     sessionMap: () => loadMap().chats,

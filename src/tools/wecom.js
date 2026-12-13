@@ -12,7 +12,7 @@
 import { defineTool, str, int, bool } from './define.js'
 import { uploadToDisk, searchDisk } from '../wecom/outbound.js'
 import { withChatId } from '../wecom/chatid.js'
-import { listSkills } from '../memory/skills.js'
+import { listSkills, addSkill } from '../memory/skills.js'
 import { isOwner } from '../core/config.js'
 import { localBlockedMessage, levelOf as localLevelOf, cfgForLocalLevel, resolveInRoots } from '../fs/local.js'
 
@@ -330,11 +330,15 @@ export function buildTools(d) {
       '该记：对方的偏好、忌讳、身份、习惯、正在做要紧事。',
       '不该记：一次性闲聊、能自己查到的公开信息、别人的隐私不该扩散到群里。',
       '',
-      'action="skill"：查「你学会的做法」（跨会话共享的流程/技巧）。系统提示里列了名字，',
+      'action="skill"：查「你记下的做法」（跨会话共享的流程/技巧）。系统提示里列了名字，',
       '用到哪条就来这里查细节 —— 别凭名字猜正文。',
+      '',
+      'action="learn"：把一条做法记进共享做法库。只有对方明确说「把这条记成做法/技能」时',
+      '才用；不要自己从聊天里提炼技能 —— 自动总结出来的做法过时得快，还会挤占每轮上下文。',
     ].join('\n'),
     properties: {
-      action: str('remember / recall / forget / skill'),
+      action: str('remember / recall / forget / skill（查做法）/ learn（记一条做法）'),
+      name: str('learn：给这条做法起个名（4~8 个字）'),
       text: str('remember：要记住的一句话（直接陈述事实，不要写「用户说」）'),
       scope: str('remember：person / scene / skill / public'),
       type: str('remember：relation / preference / fact / state / ephemeral'),
@@ -364,6 +368,23 @@ export function buildTools(d) {
           source: 'tool',
         })
         return item ? { ok: true, message: `记住了（id ${item.id}）。` } : { ok: false, message: '这条没能记下。' }
+      }
+
+      // 只在对方明确要求「把这条记成做法」时才走到这里。
+      // 自动提炼技能那条路已经摘掉了：提炼出来的做法过时得快，还会挤占每轮上下文。
+      if (action === 'learn') {
+        const text = String(args.text || '').trim()
+        if (!text) return { ok: false, message: '要记哪条做法？' }
+        const name = String(args.name || '').trim().slice(0, 20) || text.slice(0, 8)
+        const r = addSkill({
+          name,
+          text,
+          chatId: chat?.chatId || '',
+          chatName: chat?.name || chat?.displayName || '',
+          kind: chat?.kind || '',
+        })
+        if (!r?.item) return { ok: false, message: '这条没记下。' }
+        return { ok: true, message: r.merged ? `记下了：${r.item.name}（和已有那条并成一条了）。` : `记下了：${r.item.name}。` }
       }
 
       if (action === 'forget') {

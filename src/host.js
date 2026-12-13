@@ -35,6 +35,7 @@ import { checkAccess, autoRegister, deniedReply, userInAllow, groupInAllow } fro
 import * as pending from './chat/pending.js'
 import * as people from './core/people.js'
 import { createMerger } from './chat/merge.js'
+import { isRenewableFailure, isRenewCommand, createRenewBudget } from './chat/renew.js'
 import { createPlaceholder } from './chat/placeholder.js'
 import { createBackfill } from './chat/backfill.js'
 import { normalizeInbound, attachInboundImage, attachInboundFile } from './chat/inbound.js'
@@ -137,6 +138,10 @@ export function apply(ctx) {
   const sessionChat = new Map()
   /** sessionId → 这一轮的回复状态 */
   const turnState = new Map()
+
+  // 自动重开的预算：同一个企微会话 10 分钟内最多换 3 次。
+  // 换完还失败说明不是「换个会话就好」的问题，再换就是无限重建、把侧栏刷满孤儿会话。
+  const claimAutoRenew = createRenewBudget()
   // 同一个会话的一轮必须串行到「回复发出」为止：否则长任务 A 还在跑时，
   // 第二条消息 B 会覆盖 turnState 里 A 的槽位 → A 的 req_id 丢失 → 协议层发不出，
   // 表现为「会话里有回复、用户却收不到」。仿 mountChain 按 sid 排队，跨会话不互相阻塞。
@@ -474,6 +479,28 @@ export function apply(ctx) {
         log.warn(`${st.chat.chatId} 这一轮没正常结束（${d.reason?.kind || '?'}${detail ? '：' + redact(detail) : ''}）`)
         // 失败的一轮也进档案：以后排查「它当时到底怎么想的」就靠这个。
         recordRound(st, '', `这一轮没跑完：${detail || d.reason?.kind || '未知'}`)
+        // 确定性故障（上下文超限 / 会话损坏）：换一个新会话，把这条消息原样重放一遍。
+        // 只认这两类 —— 连接层异常、限流、工具超步数换会话也一样失败，白丢上下文。
+        // 有次数上限（同会话 10 分钟 3 次），换完还失败就走下面的普通报错。
+        // 先判断「是不是换个会话就能好」，再扣预算 —— 顺序不能反：
+        // 反过来的话，一次网络抖动也会吃掉一次额度，连抖三次之后真碰上上下文超限反而不换了。
+        if (cfg.features.autoRenewSession && st.items?.length && isRenewableFailure(d.reason) && claimAutoRenew(st.chat)) {
+          const why = /context|token|上下文/i.test(detail) ? '这个会话的上下文塞满了' : '这个会话有点不对劲'
+          log.info(`${st.chat.chatId} 自动换会话重放：${detail || d.reason?.kind || '未知'}`)
+          fireAndForget(
+            (async () => {
+              try {
+                await hub.renewSession(st.chat)
+                await handleBatch(st.frame, st.items, { renewNote: why })
+              } catch (error) {
+                log.warn(`自动换会话失败：${error.message}`)
+                await replyTo(st.frame, `${why}，本来想换个新会话接着来，但没换成。再试一次？`)
+              } finally { done() }
+            })(),
+            '自动换会话重放', log,
+          )
+          return
+        }
         // 「工具调太多次被内核掐了」和「真的出错了」对用户是两件事：
         // 前者把要求说具体一点往往就过，后者重试只会重复失败。以前一律回「出错了」。
         const kind = String(d.reason?.kind || '')
@@ -492,7 +519,11 @@ export function apply(ctx) {
         return
       }
       recordRound(st, text, '')
-      fireAndForget(replyTo(frame, clip(text)).finally(done), '回复消息', log)
+      // 换过会话的这一轮，回复前交代一句 —— 否则用户不知道上下文断过，
+      // 会奇怪「刚才说的你怎么忘了」。
+      const shown = clip(text)
+      const body = st.renewNote ? `（${st.renewNote}，换了新会话，早先的细节可能记不全）\n${shown}` : shown
+      fireAndForget(replyTo(frame, body).finally(done), '回复消息', log)
     }
   }
 
@@ -586,6 +617,7 @@ export function apply(ctx) {
         `你有一个跨会话的记忆库（用 wecom_memory 主动记录和回忆）。现在里面有 ${s.alive} 条还没过期的。`,
         '什么时候主动回忆：对方提到「上次」「之前说过」，或你在接一件没做完的事时，先 wecom_memory(recall) 查一下，别凭印象编。',
         '什么时候主动记：对方的偏好、忌讳、身份、正在办的要紧事。不记一次性的闲聊、不记能自己查到的公开信息。',
+        '做法（怎么做事）不要自己总结成技能：只有对方明确说「把这条记成做法」，才用 wecom_memory(action="learn") 存一条。',
         '召回时如果某条标注是从别的群/别的地方听来的，那件事不要当成当前这个群的公开信息到处讲。',
       ]
       // 技能：跨会话共享的「怎么做」。只列名字，正文按需查 ——
@@ -593,7 +625,7 @@ export function apply(ctx) {
       const sk = skills.listSkills().slice(0, 12)
       if (sk.length) {
         lines.push('')
-        lines.push('【你学会的做法】用到哪条就 wecom_memory(action="skill", query="关键字") 看细节。')
+        lines.push('【你记下的做法】用到哪条就 wecom_memory(action="skill", query="关键字") 看细节。')
         for (const x of sk) lines.push(`· ${x.name}`)
       }
       return lines.join('\n')
@@ -723,7 +755,7 @@ export function apply(ctx) {
     return name + '：' + text
   }
 
-  async function handleBatch(frame, items) {
+  async function handleBatch(frame, items, opts = {}) {
     const first = items[0]
     const chat = first.chat
     const merged = items.map((i) => lineOf(i, chat)).filter(Boolean).join('\n')
@@ -827,6 +859,10 @@ export function apply(ctx) {
         said: ownerSaid,
         merged,
         speakers,
+        // 整批要留着：换会话之后要把这一条（连同附件）原样再跑一遍
+        items,
+        // 这一轮是「换过会话后重放」的话，回复前要交代一句
+        renewNote: opts.renewNote || '',
         finishTurn,
       })
 
@@ -1094,6 +1130,20 @@ export function apply(ctx) {
       }
       await replyTo(frame, deniedReply(chat, chat.userId))
       // 管理员还没绑定任何人的话，把首个私聊者的 ID 直接告诉他，方便填进面板
+      return
+    }
+
+    // 手动重开会话（2026-12-13 定的口径：权限给所有人）。
+    // 放在鉴权之后 —— 陌生人连白名单都过不了，没必要给他开新会话占地方。
+    // 语义就是「这个会话不对劲」，所以不问原因直接换；旧会话归档、工具一起摘掉。
+    if (isRenewCommand(message.text)) {
+      try {
+        await hub.renewSession(chat)
+        await replyTo(frame, '好，换了新会话。之前聊过的事我记得大概，细节可能不全 —— 重要的事再说一遍。')
+      } catch (error) {
+        log.warn(`手动换会话失败：${error.message}`)
+        await replyTo(frame, '换会话失败了，让管理员看一眼插件日志。')
+      }
       return
     }
 
@@ -2099,6 +2149,9 @@ export function apply(ctx) {
       return { ok: true, debug: on }
     })
   })
+  // 面板上不再有「最近动静」那张卡（用户要求删掉），但这条接口留着：
+  // dev/real-probe.mjs 靠它数「回了几条」，而且 `recentMessages` 的补上下文
+  // 也读同一份记录 —— 删接口等于顺手拆了别的东西。
   route('/activity', (req) => ({ ok: true, rows: recentEntries(200), stats: chatStats() }))
   route('/quota', () => ({ ok: true, usage: usageSnapshot(), config: cfg.quota }))
   route('/quota/reset', () => { resetUsage(); return { ok: true } })

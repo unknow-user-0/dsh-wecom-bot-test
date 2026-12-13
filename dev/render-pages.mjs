@@ -70,11 +70,6 @@ const CONFIG = {
 const ROUTES = {
   '/state': STATE,
   '/config': { ok: true, config: CONFIG, services: SERVICES },
-  '/activity': { ok: true, rows: [
-    { at: now - 60e3, kind: 'in', chatId: 'wofL_…', name: '老大', text: '在吗' },
-    { at: now - 59e3, kind: 'out', chatId: 'wofL_…', name: '老大', text: '在' },
-    { at: now - 3600e3, kind: 'in', chatId: 'wrABC123', name: '太子群', text: '@海棠 看下这个表格' },
-  ], stats: { chats: 2, today: 3 } },
   '/quota': { ok: true, usage: { date: '2026-11-16', global: 1_234_567, chats: { 'dm:wofL_…': 800_000, 'group:wrABC123': 434_567 } } },
   // 预回复图状态：故意给一张「动图但不用压」的，让功能页把「发出去长什么样」
   // 和「企微里要手动点开才动」这两行都渲染出来。以前没有这个桩，
@@ -187,6 +182,18 @@ const ROUTES = {
   '/connect': { ok: true },
   '/admin/add': { ok: true },
   '/save': { ok: true },
+  // 问答档案：列表 + 单轮全文。两道桩缺一个，「看全文」这条路径就等于没被测过。
+  '/archive': { ok: true, stats: { months: 1, rounds: 2, bytes: 3277, size: '3.2 KB', tags: 1, days: 2 } },
+  '/archive/search': { ok: true, rows: [
+    { id: 'r1', at: now - 5400e3, userName: '老大', chatId: 'dm:wofL_…', chatName: '私聊', tags: ['表格', '算法'], question: '这个表格怎么算的', nodes: ['先看表头', '乘数在第二列'] },
+    { id: 'r2', at: now - 86_400e3, userName: '老二', chatId: 'group:wrABC123', chatName: '太子群', tags: [], question: '明天几点集合', nodes: [] },
+  ] },
+  '/archive/round': { ok: true, round: {
+    id: 'r1', at: now - 5400e3, userName: '老大', chatId: 'dm:wofL_…', chatName: '私聊', tags: ['表格'],
+    question: '这个表格怎么算的',
+    answer: '按行求和再乘 1.1，税率按 6% 扣。具体是「第二列 × 1.1」再减掉 6%。',
+    nodes: ['先看表头', '乘数在第二列'],
+  } },
 }
 const fetchJson = async (p) => {
   const path = String(p).replace('/wecom-bot/api', '').split('?')[0]
@@ -240,6 +247,16 @@ async function main() {
       bad++
       continue
     }
+    // 自我页有几张卡默认是收起的（记忆库/问答档案/所学技能/数据管理）：
+    // 收起时正文不进 HTML，快照和后面的断言都会以为「内容不见了」。
+    // 快照统一按「全部展开」出，断言也就不用为折叠状态写两套。
+    if (label === '自我') {
+      for (const title of ['记忆库', '问答档案', '所学技能', '数据管理']) {
+        const head = findByText(root.getTree(), title).find((n) => n.type === 'h3' && n.props?.['aria-expanded'] === false)
+        // 已经是展开状态的（比如记忆库默认就开着）不用点；断言照样在下面核对正文。
+        if (head) tree = await root.act(() => head.props.onClick())
+      }
+    }
     const html = toHtml(tree)
     writeFileSync(join(OUT, label + '.html'), wrap(label, html), 'utf8')
     const short = html.length < 2000
@@ -251,9 +268,9 @@ async function main() {
   // 只是那几组设置消失了，用户找不到还以为被删了。按区块标题点名核对。
   {
     const need = {
-      '连接': ['跑起来了吗', '机器人凭据', '会话映射', '按 token 算', '最近动静'],
+      '连接': ['跑起来了吗', '机器人凭据', '会话映射', '按 token 算'],
       '用户': ['管理员列表', '主人私聊长任务档位', '准入模式'],
-      '自我': ['选人格', '新建一份', '记忆库', '名牌', '清数据'],
+      '自我': ['选人格', '新建一份', '记忆库', '名牌', '数据管理'],
     }
     for (const [label, keys] of Object.entries(need)) {
       const f = readFileSync(join(OUT, label + '.html'), 'utf8')
@@ -576,14 +593,12 @@ async function main() {
         }
       }
     }
-    // 「最近动静」是只读回看，不是配置项，必须压在最后 ——
-    // 放中间的话，想改 bot_id 得先划过 30 条聊天记录。
+    // 「最近动静」整张卡按用户要求删掉了（收发流水属于日志页，面板不重复一遍）。
+    // 这条断言是防止谁哪天又「好心」把它加回来。
     {
       const f = readFileSync(join(OUT, '连接.html'), 'utf8')
-      const order = [...f.matchAll(/<h3 >([^<]*)</g)].map((m) => m[1]).filter((t) => !t.startsWith('今天用了多少') && !t.startsWith('最近动静'))
-      const last = [...f.matchAll(/<h3 >([^<]*)</g)].map((m) => m[1]).pop()
-      if (last !== '最近动静') { console.log('  ❌ 「最近动静」不在最后，当前最后一张是：' + last); bad++ }
-      else console.log('  ✅ 「最近动静」压在最后（前面 ' + order.length + ' 张配置卡）')
+      if (f.includes('最近动静')) { console.log('  ❌ 「最近动静」卡片又被加回来了'); bad++ }
+      else console.log('  ✅ 「最近动静」卡片已删除')
     }
 
     // 嵌套 wb-page 会让 gap 叠加，版块之间空一大块
@@ -866,6 +881,39 @@ async function main() {
           else console.log('  ✅ 第 5 步 · 完成 还在（MCP 那屏没被顶掉）')
         }
       }
+    }
+  }
+
+  // 问答档案：点「看全文」必须把全文展开在**这一条**下面，而不是挪到卡片最底下。
+  // 以前是弹在卡片底部，翻两条记录就得来回抬头。位置错了肉眼不容易发现，
+  // 所以这里按 HTML 里的先后顺序核对：全文块必须在第一行之后、第二行之前。
+  {
+    const rootAr = mini.createRoot(Page, {})
+    let tA = await rootAr.run()
+    const selfTab = findByText(tA, '自我').find((n) => n.type === 'button')
+    tA = await rootAr.act(() => selfTab.props.onClick())
+    // 档案卡默认收起，得先点开才有「搜」按钮。
+    const arHead = findByText(tA, '问答档案').find((n) => n.type === 'h3' && n.props?.['aria-expanded'] === false)
+    if (arHead) tA = await rootAr.act(() => arHead.props.onClick())
+    // 展开后全页的「搜」按钮顺序是：记忆库、问答档案、所学技能。点错了下面的断言会红，不会静默通过。
+    const searchBtns = findByText(tA, '搜')
+    tA = await rootAr.act(() => searchBtns[1].props.onClick())
+    const opened = toHtml(tA)
+    const ar = []
+    ar.push(['搜完能列出两轮问答', opened.includes('看全文') && opened.includes('这个表格怎么算的')])
+    const fullBtn = findByText(tA, '看全文')[0]
+    tA = await rootAr.act(() => fullBtn.props.onClick())
+    const hi = toHtml(tA)
+    const iRow1 = hi.indexOf('这个表格怎么算的')
+    const iFull = hi.indexOf('按行求和')
+    const iRow2 = hi.indexOf('明天几点集合')
+    ar.push(['点开后拿到了全文', iFull !== -1])
+    ar.push(['全文在第一行之后', iRow1 !== -1 && iFull > iRow1])
+    ar.push(['全文在第二行之前（没被挪到卡片最底下）', iRow2 !== -1 && iFull < iRow2])
+    ar.push(['按钮变成「收起」', hi.includes('>收起<')])
+    for (const [name, ok] of ar) {
+      if (ok) console.log('  ✅ 档案全文：' + name)
+      else { console.log('  ❌ 档案全文：' + name); bad++ }
     }
   }
 

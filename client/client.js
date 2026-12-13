@@ -207,6 +207,9 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
 .wb-sect{display:flex;flex-direction:column;gap:14px}
 .wb-card{border:1px solid var(--wb-line);border-radius:14px;background:var(--wb-card);padding:16px 18px}
 .wb-card>h3{margin:0 0 4px;font-size:14px;font-weight:650;display:flex;align-items:center;gap:8px}
+.wb-card>h3.foldable{cursor:pointer;user-select:none}
+.wb-card>h3.foldable:hover{color:var(--wb-text)}
+.wb-chev{flex:none;opacity:.5}
 .wb-card>p.wb-hint{margin:0 0 12px;color:var(--wb-sub);font-size:12.5px}
 .wb-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}
 .wb-field{display:flex;flex-direction:column;gap:5px;min-width:0}
@@ -305,11 +308,33 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
     function Field({ label, tip, children }) {
       return h('div', { className: 'wb-field' }, h('label', null, label), children, tip ? h('span', { className: 'tip' }, tip) : null)
     }
-    function Card({ title, hint, right, children }) {
+    /**
+     * 版块卡片。fold 传真值时标题变成开关：点一下收起/展开，默认收起。
+     * 收起后只留标题一行，hint、右侧动作和正文都不占版面。
+     */
+    function Card({ title, hint, right, fold, open: openInit, children }) {
+      const [open, setOpen] = useState(!!openInit)
+      const shown = !fold || open
+      const head = title ? h('h3', fold ? {
+        className: 'foldable',
+        role: 'button',
+        tabIndex: 0,
+        'aria-expanded': !!open,
+        title: open ? '收起' : '展开',
+        onClick: () => setOpen(!open),
+        onKeyDown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setOpen(!open) } },
+      } : null,
+        fold ? h('svg', {
+          className: 'wb-chev', width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none',
+          stroke: 'currentColor', strokeWidth: 2.4, strokeLinecap: 'round', strokeLinejoin: 'round',
+          'aria-hidden': true, style: { transform: open ? 'rotate(90deg)' : 'none', transition: 'transform .15s ease' },
+        }, h('path', { d: 'M9 6l6 6-6 6' })) : null,
+        title,
+        shown && right ? h('span', { style: { marginLeft: 'auto' } }, right) : null) : null
       return h('div', { className: 'wb-card' },
-        title ? h('h3', null, title, right ? h('span', { style: { marginLeft: 'auto' } }, right) : null) : null,
-        hint ? h('p', { className: 'wb-hint' }, hint) : null,
-        children)
+        head,
+        shown && hint ? h('p', { className: 'wb-hint' }, hint) : null,
+        shown ? children : null)
     }
     function Empty({ children }) { return h('div', { className: 'wb-empty' }, children) }
 
@@ -463,7 +488,8 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
           'merge.enabled', 'merge.waitSec', 'merge.maxSec', 'merge.groupWaitSec', 'merge.groupMaxSec'],
         self: ['persona', 'botName', 'features.memory', 'memory.autoDistill', 'memory.mode',
           'memory.distillTimes', 'memory.flexIdleSec', 'memory.flexMinGapSec'],
-        features: ['features.browser', 'features.localFileAccess', 'features.localFileScope', 'localFileRoots', 'history',
+        features: ['features.browser', 'features.localFileAccess', 'features.localFileScope', 'features.autoRenewSession',
+          'localFileRoots', 'history',
           'merge.placeholder', 'merge.placeholderOn', 'merge.placeholderImage', 'merge.placeholderImageOn'],
       }
       const at = (obj, path) => path.split('.').reduce((v, k) => (v == null ? v : v[k]), obj)
@@ -524,14 +550,12 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
 
     // 连接 = 概览 + 连接 + 额度
     // 顺序照「从上往下排查」来的：先看现在通不通，再改凭据，再看会话落哪，
-    // 最后才是花多少额度（额度是通了之后才需要调的东西），最底下是最近动静。
-    // 最近动静是只读回看、不是配置项，压在最后 —— 改设置时永远不用划过它。
+    // 最后才是花多少额度（额度是通了之后才需要调的东西）。
     function ConnectTab(P) {
       return h('div', { className: 'wb-page' },
         h(Overview, P),
         h(Connect, P),
-        h(Quota, P),
-        h(ActivityFeed, P))
+        h(Quota, P))
     }
 
     // 用户 = 管理员 + 准入
@@ -616,7 +640,8 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
           h('span', { className: 'wb-dim wb-small' }, it.files + ' 个文件 · ' + it.size)))
 
       return h(Card, {
-        title: '清数据',
+        title: '数据管理',
+        fold: true,
         hint: '这里的操作不可撤销，点了就没了。上面那档只清「聊出来的东西」，配置和凭据都留着；下面那档等于重新装一遍。',
       },
         h('div', { style: { display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' } },
@@ -677,25 +702,6 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
             kv('准入模式', cfg.accessMode === 'open' ? '开放（谁都能聊）' : '白名单', 'brand'),
             kv('数据目录', st.dataDir, 'brand'))))
     }
-    // 「最近动静」原来夹在概览卡片中间：前面是「跑起来了吗」，后面就是凭据。
-    // 它是只读的回看，不是配置项 —— 夹在要动手改的东西中间，只会把视线往下拽，
-    // 想改 bot_id 得先划过 30 条聊天记录。挪到「连接」最底下：想看就滚到底。
-    function ActivityFeed() {
-      const [activity, setActivity] = useState(null)
-      useEffect(() => { void get('/activity').then((r) => r?.ok && setActivity(r)) }, [])
-      const rows = (activity?.rows || []).slice(-30).reverse()
-      return h('div', { className: 'wb-sect' },
-        h(Card, { title: '最近动静', hint: '收发的消息都记在这儿，只看最近 30 条。', right: h(Btn, { sm: true, kind: 'ghost', onClick: () => void get('/activity').then((r) => r?.ok && setActivity(r)) }, '刷新') },
-          rows.length
-            ? h('div', { className: 'wb-list' }, rows.map((r, i) =>
-                h('div', { key: i, className: 'wb-item' },
-                  h('span', { className: cx('wb-tag', r.kind === 'in' ? 'brand' : 'ok') }, r.kind === 'in' ? '收' : '发'),
-                  h('div', { className: 'main' },
-                    h('div', { className: 't' }, r.name || r.chatId, h('span', { className: 'wb-dim wb-small' }, timeAgo(r.at))),
-                    h('div', { className: 'd' }, String(r.text || '').slice(0, 120))))))
-            : h(Empty, null, '还没有消息。让谁给机器人发一句试试。')))
-    }
-
     function kv(k, v, cls) {
       return h('div', { key: k, className: 'wb-item' },
         h('div', { className: 'main' },
@@ -1502,6 +1508,18 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
             h(Switch, { on: !!draft.history?.enabled, onChange: (v) => setD('history.enabled', v) })),
           h('div', { className: 'wb-dim wb-small', style: { marginTop: 8 } },
             '触发点两个：群里被 @、断线重连。补的时候先补最近的，一批塞不下就分几批，不会一次性把上下文撑爆。')),
+
+        h(Card, {
+          title: '会话自愈',
+          hint: '上下文塞满、或会话文件坏了的时候，换一个新会话把这条消息重放一遍。人格和记忆在插件里，换会话不会丢。',
+        },
+          h('div', { className: 'wb-between' },
+            h('div', null,
+              h('div', null, '上下文超限时自动换会话'),
+              h('div', { className: 'wb-dim wb-small' }, '只认这两类确定性故障；同一个会话 10 分钟最多换 3 次，换完还失败就如实报错')),
+            h(Switch, { on: draft.features?.autoRenewSession !== false, onChange: (v) => setD('features.autoRenewSession', v) })),
+          h('div', { className: 'wb-dim wb-small', style: { marginTop: 8 } },
+            '连接层异常、限流、工具调太多次这类失败不换 —— 换了也一样失败，只会白丢上下文。想手动换，在对话里说「重开会话」（所有人可用）。')),
 
         h(Card, {
           title: '预回复',
@@ -2572,10 +2590,10 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
           h('div', { className: 'wb-row' },
             h(Btn, { onClick: distill, disabled: busy === 'distill' }, busy === 'distill' ? '整理中…' : '现在整理一次'),
             st?.last?.at ? h('span', { className: 'wb-small wb-dim', style: { alignSelf: 'center' } },
-              `${timeAgo(st.last.at)}整理过：${st.last.error ? '失败（' + st.last.error + '）' : `新 ${st.last.added || 0} / 合并 ${st.last.updated || 0} / 过时 ${st.last.outdated || 0} / 技能 ${st.last.skills || 0}`}`) : null,
+              `${timeAgo(st.last.at)}整理过：${st.last.error ? '失败（' + st.last.error + '）' : `新 ${st.last.added || 0} / 合并 ${st.last.updated || 0} / 过时 ${st.last.outdated || 0}`}`) : null,
             st?.pendingDays?.length ? h('span', { className: 'wb-small wb-dim', style: { alignSelf: 'center' } }, `还有 ${st.pendingDays.length} 天没整理`) : null)),
 
-        h(Card, { title: '记忆库', hint: '四层：人（跨会话）/ 场景（这个群或这个私聊）/ 技能（所有人共享）/ 公共（全局事实）。过时的不会被删，只是不再被召回。' },
+        h(Card, { title: '记忆库', fold: true, hint: '四层：人（跨会话）/ 场景（这个群或这个私聊）/ 技能（所有人共享）/ 公共（全局事实）。过时的不会被删，只是不再被召回。' },
           stats ? h('div', { className: 'wb-row', style: { marginBottom: 12 } },
             h('span', { className: 'wb-tag brand' }, '共 ' + stats.total + ' 条'),
             h('span', { className: 'wb-tag' }, '人 ' + (stats.person || 0)),
@@ -2599,6 +2617,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
         // （问了什么、答了什么、当时怎么想的）—— 给「翻旧账」用。
         h(Card, {
           title: '问答档案',
+          fold: true,
           hint: '每一轮问答的原文，加上它当时的思路节点。按月分文件、按日期和标签建索引，翻起来不用扫全库。档案只增不删，换机器人时才清。',
           right: arStats ? h('div', { className: 'wb-dim wb-small' }, `${arStats.rounds} 轮 · ${arStats.size} · ${arStats.tags} 个标签`) : null,
         },
@@ -2608,37 +2627,39 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
             h(Btn, { onClick: () => void searchArchive(), disabled: busy === 'ar-search' }, busy === 'ar-search' ? '搜…' : '搜')),
           arRows
             ? (arRows.length
-              ? h('div', { className: 'wb-list' }, arRows.slice(0, 50).map((r) => h('div', { key: r.id, className: 'wb-item' },
-                h('span', { className: 'wb-tag brand' }, (r.tags || [])[0] || '问答'),
-                h('div', { className: 'main' },
-                  h('div', { className: 't', style: { fontWeight: 500 } }, String(r.question || '').slice(0, 80) || '（没问）'),
-                  h('div', { className: 'd' }, [
-                    r.userName || r.userId,
-                    r.chatName,
-                    (r.nodes || []).length ? `思路 ${r.nodes.length} 个节点` : '',
-                    (r.tags || []).slice(0, 3).map((t) => '#' + t).join(' '),
-                    timeAgo(r.at),
-                  ].filter(Boolean).join(' · '))),
-                h(Btn, { sm: true, kind: 'ghost', onClick: () => void openRound(r.id) }, '看全文'))))
+              ? h('div', { className: 'wb-list' }, arRows.slice(0, 50).map((r) => h('div', { key: r.id },
+                h('div', { className: 'wb-item', style: arOne && arOne.id === r.id ? { borderColor: 'var(--wb-brand)' } : {} },
+                  h('span', { className: 'wb-tag brand' }, (r.tags || [])[0] || '问答'),
+                  h('div', { className: 'main' },
+                    h('div', { className: 't', style: { fontWeight: 500 } }, String(r.question || '').slice(0, 80) || '（没问）'),
+                    h('div', { className: 'd' }, [
+                      r.userName || r.userId,
+                      r.chatName,
+                      (r.nodes || []).length ? `思路 ${r.nodes.length} 个节点` : '',
+                      (r.tags || []).slice(0, 3).map((t) => '#' + t).join(' '),
+                      timeAgo(r.at),
+                    ].filter(Boolean).join(' · '))),
+                  h(Btn, { sm: true, kind: 'ghost', onClick: () => void openRound(r.id) }, arOne && arOne.id === r.id ? '收起' : '看全文')),
+                // 全文就展开在被点的这条下面：翻旧账不用来回抬头找
+                arOne && arOne.id === r.id ? h('div', { style: { margin: '6px 0 10px', padding: '10px 12px', border: '1px solid var(--wb-line)', borderRadius: 8, maxHeight: 420, overflow: 'auto', background: 'var(--wb-card)' } },
+                  h('div', { className: 'wb-between', style: { marginBottom: 8 } },
+                    h('div', { className: 'wb-small' }, `${arOne.userName || arOne.userId} · ${arOne.chatName} · ${new Date(arOne.at).toLocaleString()}`),
+                    h(Btn, { sm: true, kind: 'ghost', onClick: () => setArOne(null) }, '收起')),
+                  h('div', { style: { marginBottom: 8 } }, h('b', null, '问：'), arOne.question || '（没问）'),
+                  h('div', { style: { marginBottom: 8, whiteSpace: 'pre-wrap' } }, h('b', null, '答：'), arOne.answer || '（没答）'),
+                  (arOne.nodes || []).length
+                    ? h('div', null,
+                      h('b', null, '当时怎么想的：'),
+                      h('ol', { style: { margin: '6px 0 0 18px', padding: 0 } }, arOne.nodes.map((n, i) => h('li', { key: i, style: { marginBottom: 4 } }, n))))
+                    : h('div', { className: 'wb-dim wb-small' }, '这一轮没有留下思路节点。')) : null)))
               : h(Empty, null, '没搜到。留空搜一次能看到全部月份。'))
-            : null,
-          // 全文弹窗：正文可能很长，所以只在点了之后才拉
-          arOne ? h('div', { style: { marginTop: 12, padding: '10px 12px', border: '1px solid var(--wb-line)', borderRadius: 8, maxHeight: 420, overflow: 'auto' } },
-            h('div', { className: 'wb-between', style: { marginBottom: 8 } },
-              h('div', { className: 'wb-small' }, `${arOne.userName || arOne.userId} · ${arOne.chatName} · ${new Date(arOne.at).toLocaleString()}`),
-              h(Btn, { sm: true, kind: 'ghost', onClick: () => setArOne(null) }, '收起')),
-            h('div', { style: { marginBottom: 8 } }, h('b', null, '问：'), arOne.question || '（没问）'),
-            h('div', { style: { marginBottom: 8, whiteSpace: 'pre-wrap' } }, h('b', null, '答：'), arOne.answer || '（没答）'),
-            (arOne.nodes || []).length
-              ? h('div', null,
-                h('b', null, '当时怎么想的：'),
-                h('ol', { style: { margin: '6px 0 0 18px', padding: 0 } }, arOne.nodes.map((n, i) => h('li', { key: i, style: { marginBottom: 4 } }, n))))
-              : h('div', { className: 'wb-dim wb-small' }, '这一轮没有留下思路节点。')) : null),
+            : null),
 
         // 所学技能：跨会话共享，跟记忆分开管 —— 记忆是「关于谁」，技能是「怎么做」
         h(Card, {
           title: '所学技能',
-          hint: '从聊天里提炼出来的可复用做法，所有会话共享。不同会话学到相似的做法会自动并成一条。',
+          fold: true,
+          hint: '你让它记下来的做法，所有会话共享。不会再自动从聊天里提炼 —— 要新增，对它说一句「把这条记成做法」。',
           right: h(Btn, { sm: true, kind: 'ghost', onClick: mergeSkills, disabled: busy === 'merge' }, busy === 'merge' ? '整合中…' : '再整合一次'),
         },
           h('div', { className: 'wb-row', style: { marginBottom: 12 } },
@@ -2688,7 +2709,7 @@ body[data-ds-dark-theme] .wb-root{--wb-brand:#3ddc84;--wb-brand-2:#07c160;--wb-d
                   timeAgo(s.at),
                 ].filter(Boolean).join(' · '))),
               h(Btn, { sm: true, kind: 'ghost', onClick: () => void post('/skills/delete', { id: s.id }).then((r) => { if (r?.ok) { toast('删了', 'ok'); void loadSkills(skQ) } }) }, '删'))))
-            : h(Empty, null, '还没学会任何做法。整理过几次之后会出现在这里。')))
+            : h(Empty, null, '还没记下任何做法。想让它记住什么，对它说「把这条记成做法：……」就行。')))
     }
 
     // ---------------- 陪伴（心情 / 主动搭话 / 生图） ----------------

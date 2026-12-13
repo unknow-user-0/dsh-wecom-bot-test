@@ -92,6 +92,11 @@ export const DEFAULTS = {
     // 没列目录就一个文件都碰不到（见 src/fs/local.js 的 rootsOf）。
     // 而默认就全盘等于「装完即开」，那不是默认值该干的事。
     localFileScope: 'roots',
+
+    // 会话自愈：上下文超限 / 会话文件坏了的时候，自动换一个新会话，把这条消息重放一遍。
+    // 只认这两类确定性故障 —— 连接层异常、限流、工具超步数不换（换了也一样失败，白丢上下文）。
+    // 同一个会话 10 分钟内最多自动换 3 次，换完还失败就如实报错，不无限重建。
+    autoRenewSession: true,
   },
 
   // 允许碰的目录（绝对路径）。面板「功能 → 本地文件」里增删。
@@ -289,6 +294,7 @@ export function normalize(c) {
   if (!['million', 'tenMillion', 'hundredMillion'].includes(c.quota.unit)) c.quota.unit = 'million'
   if (!['owner', 'ownerAdmin', 'all'].includes(c.features.localFileAccess)) c.features.localFileAccess = 'ownerAdmin'
   if (!['roots', 'all'].includes(c.features.localFileScope)) c.features.localFileScope = 'roots'
+  if (typeof c.features.autoRenewSession !== 'boolean') c.features.autoRenewSession = true
   c.localFileRoots = normalizeRoots(c.localFileRoots)
   // 浏览器操作从布尔升成三档：老配置里的 true/false 就地迁移，别让用户重设一遍
   if (c.features.browser === true) c.features.browser = 'admin'

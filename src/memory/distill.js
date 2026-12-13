@@ -1,4 +1,8 @@
-// 每日提炼：聊天流水 + 已有记忆 → 新的长期记忆 + 这个会话学到的技能。
+// 每日提炼：聊天流水 + 已有记忆 → 新的长期记忆。
+//
+// 为什么不提炼「技能/做法」：用户明确要求过 —— 自动总结出来的做法过时得很快，
+// 又会被塞进每轮提示里占上下文，越攒越像噪音。现在只有用户亲口说「把这条
+// 记成做法」时，才由模型调 wecom_memory(action="learn") 存一条。
 //
 // 为什么必须让模型来做，而不是靠工具调用：
 //   记忆工具是「模型自觉去记」，但在对话当下它既没余裕判断什么值得记，
@@ -14,7 +18,6 @@
 
 import { add as addMemory, listAll, recall } from '../memory/store.js'
 import { ask } from '../core/model.js'
-import { listSkills, updateSkill } from '../memory/skills.js'
 
 /** 一天里同一个会话超过这个条数就分段提炼（太长模型会漏掉前半段） */
 const CHUNK = 120
@@ -35,21 +38,10 @@ const SYSTEM = `你帮一个叫「{bot}」的聊天角色整理长期记忆。�
 - 尽量压短：超过 40 字就说明你在记流水账，改成概括
 - 一件事实一条，不要把两件事塞进一条
 
-同时挑出这段对话里「学会的做法」——有没有什么以后还能用的流程、格式、规则、技巧？
-比如「这个群的日报要按项目分组」「报销单要先找财务签字」「问进度时直接看 TMS 不要反复催」。
-只记真正可复用的做法，不要记这次的结论。没有就输出空数组。
-
-如果下面列了「已经学会的做法」，新学到的做法要跟它们比：
-- 说的是同一件事、只是措辞不同 → op 写 "update"，带上 "id"，text 写成整合后的完整做法
-- 明明矛盾（「用 A 表」vs「用 B 表」）→ 也写 "update"，以这次对话里更新的说法为准
-- 完全不相干 → op 写 "add"，不要带 id
-不要把「报表用 A 表汇总」和「报表用 B 表汇总」当成两条并存 —— 那是同一件事的两种说法。
+不要提炼「做法 / 技能」—— 那是用户明确要求时才单独记的东西，不在这次任务里。
 
 输出一个 JSON 对象，不要别的文字：
-{"memories":[{"op":"add","text":"一句话","about":"谁的名字或 ID","importance":0.6}],
- "skills":[{"op":"add","name":"技能名（4~8字）","text":"怎么做（一句话，40字内）"}]}
-
-skills 里的 op 只有 "add" 和 "update"，"update" 必须带上已有技能的 "id"。
+{"memories":[{"op":"add","text":"一句话","about":"谁的名字或 ID","importance":0.6}]}
 
 op 三种：
 - "add"      全新的，以前没记过
@@ -173,15 +165,13 @@ function resolveAbout(raw, kind, kindChat, roster) {
  * @param {string} o.kind 'dm' | 'group'
  * @param {string} o.chatName
  * @param {Array} o.lines 流水
- * @param {(m:object)=>void} o.addSkill 新增或整合技能
  */
-async function distillChunk({ dsh, target, botName, chatId, kind, chatName, lines, log, addSkill }) {
+async function distillChunk({ dsh, target, botName, chatId, kind, chatName, lines, log }) {
   const talk = lines.filter((l) => String(l.text || '').trim() && !String(l.text).startsWith('【系统'))
   if (talk.filter((l) => l.who !== 'bot').length < MIN_LINES) return { added: 0, updated: 0, outdated: 0, skills: 0 }
   const transcript = transcriptOf(talk)
   const related = relatedFor(chatId, transcript)
   const known = new Map(related.map((m) => [m.id, m]))
-  const knownSkills = new Map(listSkills().slice(0, COMPARE_LIMIT).map((s) => [s.id, s]))
   // 这段对话里出现过的人：名字 → id。模型写的 about 多是名字，必须对回 id。
   const roster = rosterOf(talk, kind, chatId, chatName)
 
@@ -189,19 +179,14 @@ async function distillChunk({ dsh, target, botName, chatId, kind, chatName, line
     system: SYSTEM.replace('{bot}', botName || '这个角色'),
     text: (related.length
       ? `已经记得的事：\n${related.map((m) => `#${m.id} [${whenText(m.at)}] ${m.aboutName ? '[' + m.aboutName + '] ' : ''}${m.text}`).join('\n')}\n\n`
-      : '') + (knownSkills.size
-      ? `已经学会的做法：\n${[...knownSkills.values()].map((s) => `#${s.id} ${s.name}：${s.text}`).join('\n')}\n\n`
       : '') + `对话：\n${transcript}`,
-    // 一次最多 16 条记忆 + 6 条技能，每条中文可到 40~200 字；2500 对中文偏紧，
+    // 一次最多 16 条记忆，每条中文可到 40~200 字；2500 对中文偏紧，
     // 模型稍啰嗦就被截断 → JSON 坏 → 整段白提炼还要重试。放宽到 4000 降低截断率
     // （model.js 上限 8000，安全）。
     maxTokens: 4000,
     temperature: 0.2,
   })
-  const { memories, skills } = parseJson(out)
-  // 已有技能清单：让模型能指名道姓说「这是第几条的改版」。
-  // 只给 id + 名字 + 一句话，太多了会把它挤散。
-
+  const { memories } = parseJson(out)
   let added = 0
   let updated = 0
   let outdated = 0
@@ -250,29 +235,8 @@ async function distillChunk({ dsh, target, botName, chatId, kind, chatName, line
     added += 1
   }
 
-  let skillCount = 0
-  for (const s of (skills || []).slice(0, 6)) {
-    if (!s || !String(s.text || '').trim()) continue
-    const name = String(s.name || '').trim().slice(0, 20) || '做法'
-    const text = String(s.text).trim().slice(0, 200)
-    // 模型说「这就是已有第 N 条」→ 直接覆盖那一条。
-    // 为什么不靠词面相似度自己判：「报表用 A 表汇总」和「报表用 B 表汇总」
-    // 覆盖率是 1.00 —— 字面几乎一样，意思正好相反。词面判断在这种地方必错，
-    // 而把两条矛盾的做法并成一条、或者该并的没并，都是 irreversible 的。
-    // 所以让模型在看到已有清单的情况下指名道姓，词面相似度只当兜底。
-    const sid = String(s.id || '').replace(/^#/, '')
-    const prev = sid ? knownSkills.get(sid) : null
-    if (String(s.op || '') === 'update' && prev) {
-      updateSkill(prev.id, { name, text })
-      skillCount += 1
-      continue
-    }
-    addSkill({ name, text, chatId, chatName, kind })
-    skillCount += 1
-  }
-
-  log?.debug?.(`提炼 ${chatId}：${added} 新/${updated} 合并/${outdated} 过时/${skillCount} 技能`)
-  return { added, updated, outdated, skills: skillCount }
+  log?.debug?.(`提炼 ${chatId}：${added} 新/${updated} 合并/${outdated} 过时`)
+  return { added, updated, outdated, skills: 0 }
 }
 
 /**
@@ -282,9 +246,8 @@ async function distillChunk({ dsh, target, botName, chatId, kind, chatName, line
  * @param {{provider:string,model:string}} o.target
  * @param {Array} o.lines 当天的流水（全都会话混在一起）
  * @param {string} o.botName
- * @param {(s:object)=>void} o.addSkill
  */
-export async function distillLines({ dsh, target, lines, botName = '', log, addSkill, signal }) {
+export async function distillLines({ dsh, target, lines, botName = '', log, signal }) {
   const byChat = new Map()
   for (const l of lines) {
     if (!l.chatId) continue
@@ -301,7 +264,7 @@ export async function distillLines({ dsh, target, lines, botName = '', log, addS
       if (signal && signal.aborted) throw Object.assign(new Error('已取消'), { code: 'ABORTED' })
       const part = list.slice(i, i + CHUNK)
       try {
-        const r = await distillChunk({ dsh, target, botName, chatId, kind, chatName, lines: part, log, addSkill })
+        const r = await distillChunk({ dsh, target, botName, chatId, kind, chatName, lines: part, log })
         total.added += r.added
         total.updated += r.updated
         total.outdated += r.outdated
